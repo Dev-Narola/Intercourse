@@ -93,7 +93,7 @@ pub(crate) struct Inner {
     clip_backend: RwLock<Option<Arc<dyn ClipboardBackend>>>,
     pub(crate) transfers: Mutex<crate::transfers::Transfers>,
     pub(crate) audio: Mutex<crate::audio::AudioState>,
-    pub(crate) camera: Mutex<crate::camera::CameraState>,
+    pub(crate) video: Mutex<crate::video::VideoState>,
     pub(crate) input: Mutex<crate::input::InputState>,
 }
 
@@ -205,7 +205,7 @@ impl Node {
                 clip_backend: RwLock::new(None),
                 transfers: Mutex::new(Default::default()),
                 audio: Mutex::new(Default::default()),
-                camera: Mutex::new(Default::default()),
+                video: Mutex::new(Default::default()),
                 input: Mutex::new(Default::default()),
                 shutdown,
             }),
@@ -499,7 +499,7 @@ impl Node {
 
     pub async fn shutdown(&self) {
         self.input_shutdown();
-        self.camera_shutdown();
+        self.video_shutdown();
         self.audio_shutdown();
         let _ = self.inner.shutdown.send(true);
         self.inner.endpoint.close(close::NORMAL, b"bye");
@@ -570,7 +570,7 @@ impl Node {
             info!("unpaired {}", d.name);
             self.transfers_peer_gone(id);
             self.audio_peer_gone(id);
-            self.camera_peer_gone(id);
+            self.video_peer_gone(id);
             self.input_peer_gone(id);
             self.emit(NodeEvent::Unpaired { id: d.id, name: d.name });
         }
@@ -715,7 +715,7 @@ impl Node {
                 let _ = node.send(&peer, Msg::State(state)).await;
             });
         }
-        self.camera_peer_back(&id);
+        self.video_peer_back(&id);
         self.input_peer_back(&id);
         if !was_online {
             info!("{} is online ({addr})", info.name);
@@ -774,9 +774,12 @@ impl Node {
             | Msg::AudioWant { .. }
             | Msg::MicStart { .. }
             | Msg::MicStop { .. }) => self.on_audio_msg(id, m),
-            m @ (Msg::CameraWant { .. } | Msg::CameraState { .. } | Msg::KeyframeWant) => {
-                self.on_camera_msg(id, m)
-            }
+            m @ (Msg::CameraWant { .. }
+            | Msg::CameraState { .. }
+            | Msg::KeyframeWant
+            | Msg::ScreenWant { .. }
+            | Msg::ScreenState { .. }
+            | Msg::ScreenKeyframeWant) => self.on_video_msg(id, m),
             m @ (Msg::Screen(_)
             | Msg::InputEnter { .. }
             | Msg::InputLeave
@@ -826,7 +829,7 @@ impl Node {
             info!("{name} went offline");
             self.transfers_peer_gone(id);
             self.audio_peer_gone(id);
-            self.camera_peer_gone(id);
+            self.video_peer_gone(id);
             self.input_peer_gone(id);
             self.emit(NodeEvent::DeviceOffline { id: id.to_string(), name });
         }

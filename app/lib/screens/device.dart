@@ -44,6 +44,13 @@ class DeviceScreen extends StatelessWidget {
                         ? () async => s.toast(await s.sendClipboard() ? 'Clipboard sent' : 'Clipboard is empty')
                         : null,
                   ),
+                  if (d.info.platform == Platform.windows || d.info.platform == Platform.linux)
+                    CupertinoListTile.notched(
+                      leading: const _Tile(icon: CupertinoIcons.rectangle_on_rectangle, color: Ic.accent),
+                      title: const Text('View Screen'),
+                      trailing: const CupertinoListTileChevron(),
+                      onTap: d.online ? () => _viewScreen(s, d) : null,
+                    ),
                 ],
               ),
               if (d.info.platform == Platform.windows)
@@ -133,6 +140,11 @@ class DeviceScreen extends StatelessWidget {
   Future<void> _send(BuildContext context, AppState s, Device d) async {
     final err = await s.sendFiles(d.id);
     if (err != null) s.toast("Couldn't send: $err");
+  }
+
+  Future<void> _viewScreen(AppState s, Device d) async {
+    final err = await s.viewScreen(d.id);
+    if (err != null) s.toast("Couldn't open ${d.name}'s screen: $err");
   }
 
   Future<void> _wantSound(AppState s, Device d, bool on) async {

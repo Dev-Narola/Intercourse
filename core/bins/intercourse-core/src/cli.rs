@@ -432,6 +432,16 @@ fn print_event(e: &NodeEvent) {
             (None, None) => println!("mouse     here"),
         },
         NodeEvent::ControlNotice { message, .. } => println!("mouse     {message}"),
+        NodeEvent::ScreenWanted { name, opts: Some(_), .. } => {
+            println!("screen    {name} wants to see this screen")
+        }
+        NodeEvent::ScreenWanted { .. } => {}
+        NodeEvent::Screen { device, live, sending } => println!(
+            "screen    {} {} {}",
+            if *sending { "shared with" } else { "from" },
+            short(device),
+            if *live { "started" } else { "stopped" }
+        ),
     }
 }
 

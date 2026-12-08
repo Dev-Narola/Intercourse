@@ -18,14 +18,17 @@ object Notes {
     private const val CH_ASK = "requests"
     private const val CH_FILES = "files"
     private const val CH_CAMERA = "camera"
+    private const val CH_SCREEN = "screen"
     const val ID_STATUS = 1
     const val ID_CAMERA = 2
+    const val ID_SCREEN = 3
     private const val ACCENT = 0xFF007AFF.toInt()
 
     fun pairId(pairId: Long) = 100_000 + (pairId % 100_000).toInt()
     fun offerId(transferId: Long) = 200_000 + (transferId % 100_000).toInt()
     fun doneId(transferId: Long) = 300_000 + (transferId % 100_000).toInt()
     fun cameraAskId(device: String) = 400_000 + (device.hashCode() and 0x7fff) * 2
+    fun screenAskId(device: String) = 500_000 + (device.hashCode() and 0x7fff) * 2
 
     private fun nm(ctx: Context) = ctx.getSystemService(NotificationManager::class.java)
 
@@ -44,6 +47,10 @@ object Notes {
                 },
                 NotificationChannel(CH_CAMERA, "Camera in use", NotificationManager.IMPORTANCE_LOW).apply {
                     description = "Shows while a PC uses this phone's camera and mic, with a Stop button."
+                    setShowBadge(false)
+                },
+                NotificationChannel(CH_SCREEN, "Screen sharing", NotificationManager.IMPORTANCE_LOW).apply {
+                    description = "Shows while a PC sees this phone's screen, with a Stop button."
                     setShowBadge(false)
                 },
             ),
@@ -146,6 +153,41 @@ object Notes {
             .setUsesChronometer(true)
             .setCategory(Notification.CATEGORY_SERVICE)
             .addAction(action(ctx, "Stop", CameraService.stopIntent(ctx)))
+        if (Build.VERSION.SDK_INT >= 31) b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+        return b.build()
+    }
+
+    /**
+     * "Desktop wants to see your screen": Don't Share / Share. Share goes
+     * straight to Android's own question, which it asks every time.
+     */
+    fun screenAsk(ctx: Context, device: String, name: String, opts: ShareOpts, ask: Boolean) {
+        val id = screenAskId(device)
+        val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        val open = PendingIntent.getActivity(ctx, id, ScreenAskActivity.intent(ctx, device, name, opts, ask), flags)
+        val share = PendingIntent.getActivity(ctx, id + 1, ScreenAskActivity.intent(ctx, device, name, opts, ask = false), flags)
+        val n = base(ctx, CH_ASK)
+            .setContentTitle("$name wants to see your screen")
+            .setContentText("It shows on $name until you stop it.")
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .setCategory(Notification.CATEGORY_STATUS)
+            .setTimeoutAfter(120_000)
+            .addAction(action(ctx, "Don't Share", ActionReceiver.screenNo(ctx, device)))
+            .addAction(action(ctx, "Share", share))
+            .build()
+        nm(ctx).notify(id, n)
+    }
+
+    /** Ongoing while a PC sees the screen, with Stop. */
+    fun screenOn(ctx: Context, name: String): Notification {
+        val b = base(ctx, CH_SCREEN)
+            .setContentTitle("Screen shared with $name")
+            .setContentText("$name sees everything on this screen.")
+            .setOngoing(true)
+            .setUsesChronometer(true)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .addAction(action(ctx, "Stop", ScreenService.stopIntent(ctx)))
         if (Build.VERSION.SDK_INT >= 31) b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
         return b.build()
     }

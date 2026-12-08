@@ -359,7 +359,7 @@ impl Node {
         Ok(())
     }
 
-    /// Accepts the streams a paired device opens on its session: files and camera video.
+    /// Accepts the streams a paired device opens on its session: files, camera and screen video.
     pub(crate) async fn uni_loop(self, peer: String, conn: quinn::Connection) {
         while let Ok(mut recv) = conn.accept_uni().await {
             let node = self.clone();
@@ -367,7 +367,12 @@ impl Node {
             tokio::spawn(async move {
                 match timeout(Duration::from_secs(10), read_frame(&mut recv)).await {
                     Ok(Ok(StreamHeader::File(h))) => node.on_file_stream(peer, recv, h).await,
-                    Ok(Ok(StreamHeader::Video(h))) => node.on_video_stream(peer, recv, h).await,
+                    Ok(Ok(StreamHeader::Video(h))) => {
+                        node.on_video_stream(peer, ic_proto::VideoKind::Camera, recv, h).await
+                    }
+                    Ok(Ok(StreamHeader::Screen(h))) => {
+                        node.on_video_stream(peer, ic_proto::VideoKind::Screen, recv, h).await
+                    }
                     _ => {
                         let _ = recv.stop(STREAM_REFUSED);
                     }

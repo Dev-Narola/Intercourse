@@ -1,6 +1,6 @@
 [package]
 name = "intercourse-viewer"
-description = "Shows a paired phone's camera (and plays its mic) on a PC"
+description = "Shows a paired phone's camera or a device's screen on a PC, and shares the PC's screen"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -18,6 +18,10 @@ tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros", "
 openh264 = "0.9"
 # A plain window to show frames in.
 minifb = { version = "0.29", default-features = false, features = ["x11"] }
+
+[target.'cfg(windows)'.dependencies]
+# Screen capture and the monitor list.
+ic-platform-windows.workspace = true
 
 [dev-dependencies]
 # examples/fake_phone.rs

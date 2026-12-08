@@ -553,6 +553,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ic-core",
+ "ic-platform-windows",
  "ic-proto",
  "intercourse-core",
  "minifb",

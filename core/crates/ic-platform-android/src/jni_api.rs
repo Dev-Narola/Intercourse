@@ -13,6 +13,11 @@
 //!     @JvmStatic external fun setCameraSource(on: Boolean)
 //!     @JvmStatic external fun videoFrame(buffer: ByteBuffer, offset: Int, size: Int, ptsUs: Long, flags: Int, rotation: Int): Boolean
 //!     @JvmStatic external fun setControlReady(whyNot: String?)
+//!     @JvmStatic external fun screenFrame(buffer: ByteBuffer, offset: Int, size: Int, ptsUs: Long, flags: Int): Int
+//!     @JvmStatic external fun watchScreen(device: String, optsJson: String): String
+//!     @JvmStatic external fun nextVideo(id: Long, timeoutMs: Int): ByteArray?
+//!     @JvmStatic external fun videoOptions(id: Long, optsJson: String): String?
+//!     @JvmStatic external fun unwatchVideo(id: Long)
 //!     @JvmStatic external fun stop()
 //! }
 //! ```
@@ -26,11 +31,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
+use ic_proto::ipc::CameraFeed;
 use jni::objects::{JByteBuffer, JClass, JString};
-use jni::sys::{jboolean, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
+use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 
-use crate::{logging, Bridge};
+use crate::{feed_bytes, logging, Bridge};
 
 static BRIDGE: Mutex<Option<Arc<Bridge>>> = Mutex::new(None);
 
@@ -52,6 +58,25 @@ fn to_java(env: &mut JNIEnv, s: &str) -> jstring {
 
 fn error_json(e: &anyhow::Error) -> String {
     serde_json::json!({ "Error": format!("{e:#}") }).to_string()
+}
+
+/// `size` bytes at `offset` of a direct `ByteBuffer`, read in place.
+fn with_direct<T>(
+    env: &JNIEnv,
+    buffer: &JByteBuffer,
+    offset: jint,
+    size: jint,
+    f: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<T> {
+    let addr = env.get_direct_buffer_address(buffer)?;
+    let capacity = env.get_direct_buffer_capacity(buffer)?;
+    let (offset, size) = (usize::try_from(offset)?, usize::try_from(size)?);
+    if addr.is_null() || offset.checked_add(size).is_none_or(|end| end > capacity) {
+        bail!("bad video buffer");
+    }
+    // SAFETY: a direct buffer of `capacity` bytes, which the app keeps (and
+    // doesn't touch) until this call returns; the range is checked.
+    f(unsafe { std::slice::from_raw_parts(addr.add(offset), size) })
 }
 
 /// Null when running (or already running), else the error message.
@@ -191,16 +216,9 @@ pub extern "system" fn Java_app_intercourse_Native_videoFrame<'l>(
 ) -> jboolean {
     let result = guard(|| {
         let b = bridge()?;
-        let addr = env.get_direct_buffer_address(&buffer)?;
-        let capacity = env.get_direct_buffer_capacity(&buffer)?;
-        let (offset, size) = (usize::try_from(offset)?, usize::try_from(size)?);
-        if addr.is_null() || offset.checked_add(size).is_none_or(|end| end > capacity) {
-            bail!("bad video buffer");
-        }
-        // SAFETY: a direct buffer of `capacity` bytes, which the app keeps
-        // (and doesn't touch) until this call returns; the range is checked.
-        let data = unsafe { std::slice::from_raw_parts(addr.add(offset), size) };
-        Ok(b.video_buffer(data, pts_us.max(0) as u64, flags, rotation.rem_euclid(360) as u16))
+        with_direct(&env, &buffer, offset, size, |data| {
+            Ok(b.video_buffer(data, pts_us.max(0) as u64, flags, rotation.rem_euclid(360) as u16))
+        })
     });
     if matches!(result, Ok(true)) {
         JNI_TRUE
@@ -231,6 +249,97 @@ pub extern "system" fn Java_app_intercourse_Native_stop<'l>(_env: JNIEnv<'l>, _c
         if let Some(b) = b {
             b.stop();
         }
+        Ok(())
+    });
+}
+
+/// One output buffer of the encoder recording this phone's screen (direct,
+/// as `MediaCodec` gives it). 1: make a keyframe now; 0: fine; -1: sharing
+/// ended, stop recording.
+#[no_mangle]
+pub extern "system" fn Java_app_intercourse_Native_screenFrame<'l>(
+    env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    buffer: JByteBuffer<'l>,
+    offset: jint,
+    size: jint,
+    pts_us: jlong,
+    flags: jint,
+) -> jint {
+    let result = guard(|| {
+        let b = bridge()?;
+        with_direct(&env, &buffer, offset, size, |data| b.screen_buffer(data, pts_us.max(0) as u64, flags))
+    });
+    match result {
+        Ok(true) => 1,
+        Ok(false) => 0,
+        Err(_) => -1,
+    }
+}
+
+/// Asks a device for its screen: `{"id":5}` to read with `nextVideo`, or
+/// `{"Error":"..."}`. `optsJson` is a `ScreenOpts`
+/// (`{"monitor":0,"max_height":1080,"fps":30}`).
+#[no_mangle]
+pub extern "system" fn Java_app_intercourse_Native_watchScreen<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    device: JString<'l>,
+    opts_json: JString<'l>,
+) -> jstring {
+    let reply = guard(|| {
+        let (device, opts) = (read(&mut env, &device)?, read(&mut env, &opts_json)?);
+        let opts = serde_json::from_str(&opts)?;
+        let id = bridge()?.watch_screen(&device, opts)?;
+        Ok(serde_json::json!({ "id": id }).to_string())
+    })
+    .unwrap_or_else(|e| error_json(&e));
+    to_java(&mut env, &reply)
+}
+
+/// The next frame or state of a picture being shown (see
+/// `ic_platform_android::feed_bytes`), or null after `timeoutMs`.
+#[no_mangle]
+pub extern "system" fn Java_app_intercourse_Native_nextVideo<'l>(
+    env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    id: jlong,
+    timeout_ms: jint,
+) -> jbyteArray {
+    let next = guard(|| {
+        let wait = Duration::from_millis(timeout_ms.max(0) as u64);
+        Ok(bridge()?.next_video(id as u64, wait))
+    })
+    .unwrap_or_else(|e| Some(CameraFeed::Stopped { message: format!("{e:#}") }));
+    match next {
+        Some(f) => env.byte_array_from_slice(&feed_bytes(f)).map(|a| a.into_raw()).unwrap_or(std::ptr::null_mut()),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// New options for a picture being shown. Null on success, else the error.
+#[no_mangle]
+pub extern "system" fn Java_app_intercourse_Native_videoOptions<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    id: jlong,
+    opts_json: JString<'l>,
+) -> jstring {
+    let result = guard(|| {
+        let opts = serde_json::from_str(&read(&mut env, &opts_json)?)?;
+        bridge()?.video_options(id as u64, opts)
+    });
+    match result {
+        Ok(()) => std::ptr::null_mut(),
+        Err(e) => to_java(&mut env, &format!("{e:#}")),
+    }
+}
+
+/// The viewer closed.
+#[no_mangle]
+pub extern "system" fn Java_app_intercourse_Native_unwatchVideo<'l>(_env: JNIEnv<'l>, _class: JClass<'l>, id: jlong) {
+    let _ = guard(|| {
+        bridge()?.unwatch(id as u64);
         Ok(())
     });
 }

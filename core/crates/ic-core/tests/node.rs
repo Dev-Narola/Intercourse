@@ -378,7 +378,7 @@ impl ic_core::audio::AudioBackend for FakeAudio {
     }
 }
 
-async fn camera_feed(w: &mut ic_core::camera::CameraWatch) -> ic_proto::ipc::CameraFeed {
+async fn camera_feed(w: &mut ic_core::video::VideoWatch) -> ic_proto::ipc::CameraFeed {
     tokio::time::timeout(Duration::from_secs(10), w.feed.recv())
         .await
         .expect("a camera feed item in time")
@@ -488,6 +488,116 @@ async fn phone_camera_and_mic_reach_the_pc() {
     assert_eq!(camera_feed(&mut w).await, CameraFeed::Waiting);
     match camera_feed(&mut w).await {
         CameraFeed::Stopped { message } => assert!(message.contains("doesn't let"), "{message}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn screens_are_shared_after_asking_and_stop_on_request() {
+    use ic_proto::ipc::CameraFeed;
+    use ic_proto::{Access, CameraOpts, ScreenOpts};
+
+    let desk = node("Desk").await;
+    let laptop = node("Laptop").await;
+    pair(&desk, &laptop).await;
+
+    // Nothing can share the laptop's screen yet (no sharer running there).
+    let mut w = desk.watch_screen(&laptop.id(), ScreenOpts::default()).await.unwrap();
+    assert_eq!(camera_feed(&mut w).await, CameraFeed::Waiting);
+    match camera_feed(&mut w).await {
+        CameraFeed::Stopped { message } => assert_eq!(message, "Laptop can't share its screen."),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    desk.unwatch_video(&w.device, w.kind, w.viewer).await;
+
+    // The sharer runs. Permission is "Ask" by default.
+    laptop.set_screen_source(true);
+    laptop.set_camera_source(true);
+    let mut ev = laptop.subscribe();
+    let mut desk_ev = desk.subscribe();
+    let opts = ScreenOpts { monitor: 2, max_height: 720, fps: 15 };
+    let mut w = desk.watch_screen(&laptop.id(), opts).await.unwrap();
+    assert_eq!(camera_feed(&mut w).await, CameraFeed::Waiting);
+    let e = next(&mut ev, "screen wanted", |e| matches!(e, NodeEvent::ScreenWanted { .. })).await;
+    assert_eq!(
+        e,
+        NodeEvent::ScreenWanted { device: desk.id(), name: "Desk".into(), opts: Some(opts), ask: true }
+    );
+
+    // Allowed: frames flow. The camera runs at the same time without mixing in.
+    laptop.screen_started(&desk.id(), 1280, 720).await.unwrap();
+    assert_eq!(laptop.screen_shared_with(), Some(desk.id()));
+    let mut cam =
+        desk.watch_camera(&laptop.id(), CameraOpts { mic: false, ..Default::default() }).await.unwrap();
+    next(&mut ev, "camera wanted", |e| matches!(e, NodeEvent::CameraWanted { opts: Some(_), .. })).await;
+    laptop.camera_started(&desk.id(), 640, 480, false).await.unwrap();
+    let frames = {
+        let laptop = laptop.clone();
+        tokio::spawn(async move {
+            for i in 0..40u64 {
+                let key = i % 10 == 0;
+                let nal = if key { 0x65 } else { 0x41 };
+                let _ = laptop.screen_frame(&[0, 0, 0, 1, nal, 0x5c], i * 66_666, key);
+                laptop.video_frame(&[0, 0, 0, 1, nal, 0xca], i * 33_333, key, 0);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+    };
+    assert_eq!(camera_feed(&mut w).await, CameraFeed::Started { width: 1280, height: 720 });
+    for _ in 0..5 {
+        match camera_feed(&mut w).await {
+            CameraFeed::Frame { data, .. } => assert_eq!(data[5], 0x5c, "screen frames only"),
+            other => panic!("expected screen frames, got {other:?}"),
+        }
+    }
+    let mut saw_camera = false;
+    while !saw_camera {
+        match camera_feed(&mut cam).await {
+            CameraFeed::Frame { data, .. } => {
+                assert_eq!(data[5], 0xca, "camera frames only");
+                saw_camera = true;
+            }
+            CameraFeed::Waiting | CameraFeed::Started { .. } => {}
+            other => panic!("expected camera frames, got {other:?}"),
+        }
+    }
+    next(&mut desk_ev, "screen live", |e| matches!(e, NodeEvent::Screen { live: true, sending: false, .. }))
+        .await;
+    frames.await.unwrap();
+    desk.unwatch_camera(&cam.device, cam.viewer).await;
+
+    // Another monitor: no new question.
+    let opts1 = ScreenOpts { monitor: 1, ..opts };
+    desk.set_video_want(&laptop.id(), ic_core::video::VideoWant::Screen(opts1)).await.unwrap();
+    let e =
+        next(&mut ev, "new monitor", |e| matches!(e, NodeEvent::ScreenWanted { opts: Some(_), .. })).await;
+    assert_eq!(
+        e,
+        NodeEvent::ScreenWanted { device: desk.id(), name: "Desk".into(), opts: Some(opts1), ask: false }
+    );
+
+    // Stop pressed on the laptop: the viewer is told, the sharer stops.
+    laptop.screen_stopped(&desk.id(), Some("Laptop stopped sharing.".into())).await;
+    loop {
+        // Frames still queued for the viewer come first.
+        match camera_feed(&mut w).await {
+            CameraFeed::Frame { .. } => continue,
+            CameraFeed::Stopped { message } => break assert_eq!(message, "Laptop stopped sharing."),
+            other => panic!("expected the stop, got {other:?}"),
+        }
+    }
+    assert!(laptop.screen_frame(&[0, 0, 0, 1, 0x65], 0, true).is_err(), "the sharer learns it ended");
+    assert_eq!(laptop.screen_shared_with(), None);
+    desk.unwatch_video(&w.device, w.kind, w.viewer).await;
+
+    // Screen sharing turned off for the desk: refused.
+    let mut perms = laptop.permissions(&desk.id()).unwrap();
+    perms.screen = Access::Off;
+    laptop.set_permissions(&desk.id(), perms).unwrap();
+    let mut w = desk.watch_screen(&laptop.id(), opts).await.unwrap();
+    assert_eq!(camera_feed(&mut w).await, CameraFeed::Waiting);
+    match camera_feed(&mut w).await {
+        CameraFeed::Stopped { message } => assert!(message.contains("see its screen"), "{message}"),
         other => panic!("expected a refusal, got {other:?}"),
     }
 }

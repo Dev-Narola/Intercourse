@@ -192,6 +192,31 @@ pub enum StreamHeader {
     File(FileStreamHeader),
     /// Camera video; then frames as described in [`video`].
     Video(VideoHeader),
+    /// Screen video (PRD F7); frames as for the camera.
+    Screen(VideoHeader),
+}
+
+/// Which picture a video stream carries.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VideoKind {
+    Camera,
+    Screen,
+}
+
+/// What a viewer asks of a shared screen (PRD F7).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenOpts {
+    /// 0: the main monitor; 1, 2, ...: that monitor (PCs).
+    pub monitor: u8,
+    /// At most this many lines (720 or 1080); smaller screens go as they are.
+    pub max_height: u16,
+    pub fps: u8,
+}
+
+impl Default for ScreenOpts {
+    fn default() -> Self {
+        Self { monitor: 0, max_height: 1080, fps: 30 }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -411,6 +436,18 @@ pub enum Msg {
     InputRefused {
         message: String,
     },
+    /// Please share your screen with me, or stop. Sent again to change options.
+    ScreenWant {
+        on: bool,
+        opts: ScreenOpts,
+    },
+    /// Sharing started (a screen stream follows) or stopped / was refused.
+    ScreenState {
+        live: bool,
+        message: Option<String>,
+    },
+    /// The screen viewer lost frames: please send a keyframe soon.
+    ScreenKeyframeWant,
 }
 
 /// Raw PCM: signed 16-bit little-endian, interleaved.
@@ -537,6 +574,9 @@ mod tests {
             Msg::MicStart { stream: 0x81, format: AudioFormat { rate: 48_000, channels: 1 } },
             Msg::MicStop { stream: 0x81 },
             Msg::Screen(ScreenInfo { width: 3840, height: 1080, scale_pct: 100 }),
+            Msg::ScreenWant { on: true, opts: ScreenOpts { monitor: 2, ..Default::default() } },
+            Msg::ScreenState { live: false, message: Some("Declined on Desk.".into()) },
+            Msg::ScreenKeyframeWant,
             Msg::InputEnter { x: 0, y: 540 },
             Msg::InputButton { button: MouseButton::Right, down: true },
             Msg::InputWheel { dx: 0, dy: -120 },
@@ -568,6 +608,7 @@ mod tests {
         for h in [
             StreamHeader::File(FileStreamHeader { transfer_id: 1, index: 2, size: 3 }),
             StreamHeader::Video(VideoHeader { codec: VideoCodec::H264, width: 1280, height: 720 }),
+            StreamHeader::Screen(VideoHeader { codec: VideoCodec::H264, width: 1920, height: 1080 }),
         ] {
             assert_eq!(decode::<StreamHeader>(&encode(&h).unwrap()).unwrap(), h);
         }

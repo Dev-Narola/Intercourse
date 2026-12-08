@@ -16,6 +16,11 @@
 //! - `videoFrame(buffer, offset, size, ptsUs, flags, rotation)` passes one
 //!   output buffer of the app's H.264 encoder (`MediaCodec`) to the PC that
 //!   watches the camera (after `CameraStarted`, see [`Bridge::video_buffer`]);
+//! - `screenFrame(buffer, offset, size, ptsUs, flags)`: the same for this
+//!   phone's screen, shared with a PC after `ScreenStarted`;
+//! - `watchScreen(device, optsJson)`, `nextVideo(id, timeoutMs)`,
+//!   `videoOptions(id, optsJson)` and `unwatchVideo(id)` show another
+//!   device's screen on this phone (see [`Bridge::watch_screen`]);
 //! - `stop()`.
 //!
 //! Sound from PCs plays through AAudio (`ic-audio`), straight from the core,
@@ -28,18 +33,20 @@ mod jni_api;
 mod logging;
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use ic_clipboard::ClipboardBackend;
 use ic_core::config::Config;
 use ic_core::identity::PlainKeys;
 use ic_core::input::InputInjector;
+use ic_core::video::{VideoWant, VideoWatch};
 use ic_core::{Node, NodeOptions};
-use ic_proto::ipc::{IpcReply, IpcRequest, NodeEvent};
-use ic_proto::{DeviceState, InputEvent};
+use ic_proto::ipc::{CameraFeed, IpcReply, IpcRequest, NodeEvent};
+use ic_proto::{DeviceState, InputEvent, ScreenOpts};
 use serde::Serialize;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
@@ -98,7 +105,33 @@ pub struct Bridge {
     node: Node,
     events: Mutex<mpsc::UnboundedReceiver<AppEvent>>,
     video: Mutex<H264Frames>,
+    screen: Mutex<H264Frames>,
     injector: Arc<AppInjector>,
+    /// Pictures of other devices shown on this phone, by viewer id.
+    watches: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<VideoWatch>>>>,
+}
+
+/// What [`Bridge::next_video`] gives the app's viewer, as bytes:
+/// a frame is `0, key, pts_us (8, big-endian), rotation (2), data...`;
+/// anything else is `1` and the `CameraFeed` as JSON (`Waiting`,
+/// `{"Started":{"width":1920,"height":1080}}`, `{"Stopped":{"message":"..."}}`).
+pub fn feed_bytes(f: CameraFeed) -> Vec<u8> {
+    match f {
+        CameraFeed::Frame { pts_us, key, rotation, data } => {
+            let mut out = Vec::with_capacity(12 + data.len());
+            out.push(0);
+            out.push(key as u8);
+            out.extend_from_slice(&pts_us.to_be_bytes());
+            out.extend_from_slice(&rotation.to_be_bytes());
+            out.extend_from_slice(&data);
+            out
+        }
+        other => {
+            let mut out = vec![1];
+            out.extend_from_slice(to_json(&other).as_bytes());
+            out
+        }
+    }
 }
 
 /// `MediaCodec.BufferInfo` flags.
@@ -174,6 +207,9 @@ impl Bridge {
         let injector =
             Arc::new(AppInjector { tx: tx.clone(), not_ready: Mutex::new(Some(CONTROL_OFF.into())) });
         node.set_input_injector(injector.clone());
+        // Every supported Android version can record its screen (MediaProjection),
+        // after the user agrees each time.
+        node.set_screen_source(true);
         let mut sub = node.subscribe();
         rt.spawn(async move {
             loop {
@@ -189,7 +225,15 @@ impl Bridge {
             }
         });
         info!("core started for the app");
-        Ok(Bridge { rt, node, events: Mutex::new(rx), video: Mutex::default(), injector })
+        Ok(Bridge {
+            rt,
+            node,
+            events: Mutex::new(rx),
+            video: Mutex::default(),
+            screen: Mutex::default(),
+            injector,
+            watches: Mutex::default(),
+        })
     }
 
     /// Whether the app's accessibility service can take a PC's mouse and
@@ -214,6 +258,66 @@ impl Bridge {
             Some((frame, key)) => self.node.video_frame(&frame, pts_us, key, rotation),
             None => false,
         }
+    }
+
+    /// One output buffer of the encoder recording this phone's screen, as
+    /// for [`Bridge::video_buffer`]. True asks for a keyframe; an error means
+    /// sharing ended and the app should stop recording.
+    pub fn screen_buffer(&self, data: &[u8], pts_us: u64, flags: i32) -> Result<bool> {
+        let mut screen = self.screen.lock().unwrap();
+        match screen.push(data, flags) {
+            Some((frame, key)) => self.node.screen_frame(&frame, pts_us, key),
+            None => Ok(false),
+        }
+    }
+
+    /// Asks `device` for its screen, to show on this phone. Returns the id
+    /// for [`Bridge::next_video`], [`Bridge::video_options`] and
+    /// [`Bridge::unwatch`].
+    pub fn watch_screen(&self, device: &str, opts: ScreenOpts) -> Result<u64> {
+        let w = self.rt.block_on(self.node.watch_screen(device, opts))?;
+        let id = w.viewer;
+        self.watches.lock().unwrap().insert(id, Arc::new(tokio::sync::Mutex::new(w)));
+        Ok(id)
+    }
+
+    /// The next thing for viewer `id` (see [`feed_bytes`]), or `None` after
+    /// `wait`. Once the picture is gone it says `Stopped`, again and again.
+    pub fn next_video(&self, id: u64, wait: Duration) -> Option<CameraFeed> {
+        let gone = |message: &str| Some(CameraFeed::Stopped { message: message.into() });
+        let Some(w) = self.watches.lock().unwrap().get(&id).cloned() else {
+            return gone("Closed.");
+        };
+        let next = self.rt.block_on(async {
+            let mut w = w.lock().await;
+            tokio::time::timeout(wait, w.feed.recv()).await
+        });
+        match next {
+            Ok(Some(f)) => Some(f),
+            Ok(None) => gone("Disconnected."),
+            Err(_) => None,
+        }
+    }
+
+    /// Another quality or monitor for a picture being shown.
+    pub fn video_options(&self, id: u64, opts: ScreenOpts) -> Result<()> {
+        let w = self.watches.lock().unwrap().get(&id).cloned().context("that picture is closed")?;
+        let device = self.rt.block_on(async { w.lock().await.device.clone() });
+        self.rt.block_on(self.node.set_video_want(&device, VideoWant::Screen(opts)))
+    }
+
+    /// The viewer closed.
+    pub fn unwatch(&self, id: u64) {
+        let Some(w) = self.watches.lock().unwrap().remove(&id) else { return };
+        let node = self.node.clone();
+        // Not waiting for the lock: a reader may be inside `next_video`.
+        self.rt.spawn(async move {
+            let (device, kind, viewer) = {
+                let w = w.lock().await;
+                (w.device.clone(), w.kind, w.viewer)
+            };
+            node.unwatch_video(&device, kind, viewer).await;
+        });
     }
 
     /// `IpcRequest` JSON in, `IpcReply` JSON out.
@@ -352,6 +456,24 @@ mod tests {
         assert_eq!(first_nal_type(&[1, 2, 3]), None);
     }
 
+    /// What ScreenView.kt reads.
+    #[test]
+    fn video_feed_bytes() {
+        let f = feed_bytes(CameraFeed::Frame { pts_us: 0x0102, key: true, rotation: 90, data: vec![7, 8] });
+        assert_eq!(f, [0, 1, 0, 0, 0, 0, 0, 0, 1, 2, 0, 90, 7, 8]);
+        assert_eq!(feed_bytes(CameraFeed::Waiting), b"\x01\"Waiting\"");
+        assert_eq!(
+            feed_bytes(CameraFeed::Started { width: 1920, height: 1080 }),
+            b"\x01{\"Started\":{\"width\":1920,\"height\":1080}}"
+        );
+        assert_eq!(
+            feed_bytes(CameraFeed::Stopped { message: "Bye.".into() }),
+            b"\x01{\"Stopped\":{\"message\":\"Bye.\"}}"
+        );
+        let opts: ScreenOpts = serde_json::from_str(r#"{"monitor":0,"max_height":720,"fps":30}"#).unwrap();
+        assert_eq!(opts, ScreenOpts { monitor: 0, max_height: 720, fps: 30 });
+    }
+
     #[test]
     fn starts_answers_and_stops() {
         let dir = std::env::temp_dir().join(format!("ic-android-{}", std::process::id()));
@@ -377,6 +499,13 @@ mod tests {
         let started =
             b.request_json(r#"{"CameraStarted":{"device":"nobody","width":640,"height":480,"mic":false}}"#);
         assert!(started.starts_with("{\"Error\""), "{started}");
+        // Screens: nothing shared yet, nobody to watch.
+        assert!(b.screen_buffer(&[0, 0, 0, 1, 0x65], 0, BUFFER_FLAG_KEY_FRAME).is_err(), "not sharing");
+        assert!(!b.screen_buffer(&[0, 0, 0, 1, 0x67], 0, BUFFER_FLAG_CODEC_CONFIG).unwrap());
+        assert!(b.watch_screen("nobody", ScreenOpts::default()).is_err());
+        assert!(matches!(b.next_video(42, Duration::ZERO), Some(CameraFeed::Stopped { .. })));
+        assert!(b.video_options(42, ScreenOpts::default()).is_err());
+        b.unwatch(42);
         b.stop();
         let _ = std::fs::remove_dir_all(dir);
     }

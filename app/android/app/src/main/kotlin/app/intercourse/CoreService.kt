@@ -129,6 +129,7 @@ class CoreService : Service() {
             "TransferFinished" -> v?.let { transferFinished(it) }
             "DeviceOnline", "DeviceOffline", "Unpaired" -> refreshStatus()
             "CameraWanted" -> v?.let { Cameras.wanted(this, it) }
+            "ScreenWanted" -> v?.let { Screens.wanted(this, it) }
             "Sound" -> v?.optJSONArray("playing_from")?.let { arr ->
                 val now = (0 until arr.length()).map { arr.getString(it) }
                 if (now != playingFrom) {

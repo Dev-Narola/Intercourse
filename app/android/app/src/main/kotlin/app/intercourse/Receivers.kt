@@ -12,6 +12,15 @@ class ActionReceiver : BroadcastReceiver() {
         private const val PAIR = "app.intercourse.PAIR"
         private const val FILES = "app.intercourse.FILES"
         private const val CAMERA_NO = "app.intercourse.CAMERA_NO"
+        private const val SCREEN_NO = "app.intercourse.SCREEN_NO"
+
+        fun screenNo(ctx: Context, device: String): PendingIntent {
+            val i = Intent(ctx, ActionReceiver::class.java).setAction(SCREEN_NO).putExtra("device", device)
+            return PendingIntent.getBroadcast(
+                ctx, Notes.screenAskId(device), i,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+        }
 
         fun pair(ctx: Context, pairId: Long, accept: Boolean) = pending(ctx, PAIR, pairId, accept)
         fun files(ctx: Context, transferId: Long, accept: Boolean) = pending(ctx, FILES, transferId, accept)
@@ -37,6 +46,12 @@ class ActionReceiver : BroadcastReceiver() {
             val device = intent.getStringExtra("device") ?: return
             Notes.cancel(ctx, Notes.cameraAskId(device))
             Cameras.stopped(ctx, device, Cameras.DECLINED)
+            return
+        }
+        if (intent.action == SCREEN_NO) {
+            val device = intent.getStringExtra("device") ?: return
+            Notes.cancel(ctx, Notes.screenAskId(device))
+            Screens.stopped(ctx, device, Screens.DECLINED)
             return
         }
         val id = intent.getLongExtra("id", -1)

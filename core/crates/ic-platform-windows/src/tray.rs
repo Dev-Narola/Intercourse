@@ -81,6 +81,8 @@ pub struct TrayState {
     pub controlling: Option<String>,
     /// Name of the device whose mouse and keyboard work this PC now.
     pub controlled_by: Option<String>,
+    /// Id of the device this PC's screen is shared with now.
+    pub sharing_with: Option<String>,
 }
 
 /// Where a device sits for the mouse and keyboard.
@@ -161,6 +163,9 @@ impl TrayState {
         if let Some(name) = &self.controlling {
             tip.push_str(&format!("\nMouse and keyboard on {name}"));
         }
+        if let Some(id) = &self.sharing_with {
+            tip.push_str(&format!("\nScreen shared with {}", self.name_of(id).unwrap_or("a device")));
+        }
         tip
     }
 }
@@ -182,6 +187,10 @@ pub enum TrayAction {
     OpenCamera(String),
     /// Where the devices sit for the mouse and keyboard (ids, left to right).
     SetRow(Vec<String>),
+    /// Show a device's screen on this PC.
+    ViewScreen(String),
+    /// Stop sharing this PC's screen with a device.
+    StopSharing(String),
     Quit,
 }
 
@@ -567,6 +576,13 @@ impl Menu {
         insert(root, "Intercourse", 0, std::ptr::null_mut(), Look { bold: true, ..GRAY });
         insert(root, &format!("This PC: {}", s.this_device), 0, std::ptr::null_mut(), GRAY);
         separator(root);
+        // Sharing the screen always shows, with its Stop first (PRD F7.7).
+        if let Some(id) = &s.sharing_with {
+            let name = s.name_of(id).unwrap_or("a device");
+            let stop = Cmd::Do(TrayAction::StopSharing(id.clone()));
+            self.add(root, &format!("Stop Sharing Screen with {name}"), stop, Look { bold: true, ..PLAIN });
+            separator(root);
+        }
 
         if s.paired.is_empty() {
             insert(root, "No devices yet", 0, std::ptr::null_mut(), GRAY);
@@ -582,6 +598,8 @@ impl Menu {
                 let cam = Cmd::Do(TrayAction::OpenCamera(d.id.clone()));
                 self.add(sub, "Open Camera", cam, Look { grayed: !d.online, ..PLAIN });
             }
+            let screen = Cmd::Do(TrayAction::ViewScreen(d.id.clone()));
+            self.add(sub, "View Screen", screen, Look { grayed: !d.online, ..PLAIN });
             self.add(sub, "Remove Device\u{2026}", Cmd::Do(TrayAction::Unpair(d.id.clone())), PLAIN);
             let look = Look { checked: d.online, radio: true, ..PLAIN };
             insert(root, &format!("{}\t{}", d.name, d.kind), 0, sub, look);
@@ -642,6 +660,20 @@ impl Menu {
         if !s.camera_from.is_empty() {
             let text = format!("Camera from {} is on", s.camera_from.join(", "));
             insert(root, &text, 0, std::ptr::null_mut(), GRAY);
+        }
+        match s.online().as_slice() {
+            [] => {}
+            [one] => {
+                let cmd = Cmd::Do(TrayAction::ViewScreen(one.id.clone()));
+                self.add(root, &format!("View {} Screen", one.name), cmd, PLAIN);
+            }
+            many => {
+                let sub = CreatePopupMenu();
+                for d in many {
+                    self.add(sub, &d.name, Cmd::Do(TrayAction::ViewScreen(d.id.clone())), PLAIN);
+                }
+                insert(root, "View Screen", 0, sub, PLAIN);
+            }
         }
         if !s.paired.is_empty() {
             self.mouse_and_keyboard(root, s);

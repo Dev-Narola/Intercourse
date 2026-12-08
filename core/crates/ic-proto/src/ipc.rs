@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{CameraOpts, DeviceInfo, DeviceState, Permissions, ScreenInfo};
+use crate::{CameraOpts, DeviceInfo, DeviceState, Permissions, ScreenInfo, ScreenOpts};
 
 /// A device as the UI sees it: paired or just discovered, online or not.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -83,7 +83,7 @@ pub struct ControlInfo {
     pub controlled_by: Option<String>,
 }
 
-/// What a camera viewer receives after `IpcRequest::WatchCamera`.
+/// What a viewer receives after `IpcRequest::WatchCamera` or `WatchScreen`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum CameraFeed {
     /// Asked the device; it may be waiting for its user to allow it.
@@ -178,6 +178,21 @@ pub enum NodeEvent {
         device: String,
         message: String,
     },
+    /// A device wants to see this device's screen (`opts`), or no longer
+    /// (`None`). For whatever shares the screen here; `ask`: confirm first.
+    ScreenWanted {
+        device: String,
+        name: String,
+        opts: Option<ScreenOpts>,
+        ask: bool,
+    },
+    /// Screen sharing started or stopped. `sending`: this device's screen
+    /// goes to `device`; otherwise `device`'s screen shows here.
+    Screen {
+        device: String,
+        live: bool,
+        sending: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -267,6 +282,36 @@ pub enum IpcRequest {
     SetScreen {
         screen: ScreenInfo,
     },
+    /// Turn this connection into a `IpcReply::Camera` feed of a device's
+    /// screen. The client may send `ScreenOptions` later; closing stops it.
+    WatchScreen {
+        device: String,
+        opts: ScreenOpts,
+    },
+    /// New options for the screen being watched on this connection.
+    ScreenOptions {
+        opts: ScreenOpts,
+    },
+    /// (Screen sharer) This device's screen goes to `device` now; frames
+    /// follow as `ScreenFrame` (or through the phone app's own channel).
+    ScreenStarted {
+        device: String,
+        width: u16,
+        height: u16,
+    },
+    /// (Screen sharer) One encoded frame (Annex-B; keyframes carry SPS and
+    /// PPS). The reply is `KeyframeWanted`, or an error once sharing ended.
+    ScreenFrame {
+        pts_us: u64,
+        key: bool,
+        data: Vec<u8>,
+    },
+    /// Sharing with `device` stopped (`message`: why, if not asked to).
+    /// Also the answer when the user declines, and how Stop is pressed.
+    ScreenStopped {
+        device: String,
+        message: Option<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -275,12 +320,18 @@ pub enum IpcReply {
     Error(String),
     Status(StatusInfo),
     Devices(Vec<DeviceView>),
-    PairStarted { pair_id: u64 },
+    PairStarted {
+        pair_id: u64,
+    },
     Event(NodeEvent),
-    TransferStarted { transfer_id: u64 },
+    TransferStarted {
+        transfer_id: u64,
+    },
     Sound(SoundInfo),
     Camera(CameraFeed),
     Control(ControlInfo),
+    /// After `ScreenFrame`: whether the encoder should make a keyframe now.
+    KeyframeWanted(bool),
 }
 
 #[cfg(test)]

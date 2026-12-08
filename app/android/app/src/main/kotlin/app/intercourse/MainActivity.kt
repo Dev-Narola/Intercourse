@@ -94,6 +94,20 @@ class MainActivity : FlutterActivity() {
                 CameraService.stopByUser()
                 result.success(null)
             }
+            "screenState" -> result.success(ScreenService.state())
+            "stopScreen" -> {
+                ScreenService.stopByUser()
+                result.success(null)
+            }
+            "viewScreen" -> {
+                val device = call.arguments as String
+                try {
+                    startActivity(ScreenViewActivity.intent(this, device, CoreHub.names[device] ?: "the PC"))
+                    result.success(null)
+                } catch (e: Exception) {
+                    result.error("view", e.message ?: "can't open the viewer", null)
+                }
+            }
             "appVersion" -> result.success(packageManager.getPackageInfo(packageName, 0).versionName)
             "shareLog" -> {
                 shareLog()

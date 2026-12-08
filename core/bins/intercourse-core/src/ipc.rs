@@ -5,10 +5,11 @@
 use std::time::Duration;
 
 use anyhow::{bail, Result};
+use ic_core::video::VideoWant;
 use ic_core::Node;
 use ic_proto::framing::{read_frame, read_raw, write_frame};
 use ic_proto::ipc::{CameraFeed, IpcReply, IpcRequest, NodeEvent};
-use ic_proto::CameraOpts;
+use ic_proto::{CameraOpts, ScreenOpts};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, warn};
@@ -159,7 +160,10 @@ where
             Err(_) => return Ok(()), // client closed
         };
         if let IpcRequest::WatchCamera { device, opts } = req {
-            return camera_feed(node, &device, opts, rd, wr).await;
+            return video_feed(node, &device, VideoWant::Camera(opts), rd, wr).await;
+        }
+        if let IpcRequest::WatchScreen { device, opts } = req {
+            return video_feed(node, &device, VideoWant::Screen(opts), rd, wr).await;
         }
         if req == IpcRequest::Watch {
             let mut events = node.subscribe();
@@ -181,14 +185,14 @@ where
     }
 }
 
-/// A camera viewer's connection: frames out, option changes in, until the
-/// viewer closes it.
-async fn camera_feed<R, W>(node: Node, device: &str, opts: CameraOpts, mut rd: R, mut wr: W) -> Result<()>
+/// A camera or screen viewer's connection: frames out, option changes in,
+/// until the viewer closes it.
+async fn video_feed<R, W>(node: Node, device: &str, want: VideoWant, mut rd: R, mut wr: W) -> Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin,
 {
-    let mut watch = match node.watch_camera(device, opts).await {
+    let mut watch = match node.watch_video(device, want).await {
         Ok(w) => w,
         Err(e) => return write_frame(&mut wr, &IpcReply::Error(format!("{e:#}"))).await,
     };
@@ -210,12 +214,18 @@ where
                     None => return Ok(()),
                 },
                 req = requests.recv() => match req {
-                    Some(IpcRequest::CameraOptions { opts }) => {
-                        if let Err(e) = node.set_camera_opts(&watch.device, opts).await {
-                            debug!("camera options not applied: {e:#}");
+                    Some(req) => {
+                        let want = match req {
+                            IpcRequest::CameraOptions { opts } => Some(VideoWant::Camera(opts)),
+                            IpcRequest::ScreenOptions { opts } => Some(VideoWant::Screen(opts)),
+                            _ => None,
+                        };
+                        if let Some(want) = want.filter(|w| w.kind() == watch.kind) {
+                            if let Err(e) = node.set_video_want(&watch.device, want).await {
+                                debug!("video options not applied: {e:#}");
+                            }
                         }
                     }
-                    Some(_) => {}
                     None => return Ok(()), // the viewer closed
                 },
             }
@@ -223,7 +233,7 @@ where
     }
     .await;
     reader.abort();
-    node.unwatch_camera(&watch.device, watch.viewer).await;
+    node.unwatch_video(&watch.device, watch.kind, watch.viewer).await;
     result
 }
 
@@ -256,6 +266,11 @@ impl CameraControl {
     pub async fn set_opts(&mut self, opts: CameraOpts) -> Result<()> {
         write_frame(&mut self.wr, &IpcRequest::CameraOptions { opts }).await
     }
+
+    /// For a screen opened with [`Client::watch_screen`].
+    pub async fn set_screen_opts(&mut self, opts: ScreenOpts) -> Result<()> {
+        write_frame(&mut self.wr, &IpcRequest::ScreenOptions { opts }).await
+    }
 }
 
 impl Client {
@@ -286,6 +301,26 @@ impl Client {
         self.call(&IpcRequest::WatchCamera { device: device.to_string(), opts }).await?;
         let (rd, wr) = tokio::io::split(self.stream);
         Ok((CameraReader { rd }, CameraControl { wr }))
+    }
+
+    /// Opens a device's screen on this connection, as [`Client::watch_camera`].
+    pub async fn watch_screen(
+        mut self,
+        device: &str,
+        opts: ScreenOpts,
+    ) -> Result<(CameraReader, CameraControl)> {
+        self.call(&IpcRequest::WatchScreen { device: device.to_string(), opts }).await?;
+        let (rd, wr) = tokio::io::split(self.stream);
+        Ok((CameraReader { rd }, CameraControl { wr }))
+    }
+
+    /// (Screen sharer) One encoded frame. True: make a keyframe now. An
+    /// error means sharing ended.
+    pub async fn screen_frame(&mut self, pts_us: u64, key: bool, data: Vec<u8>) -> Result<bool> {
+        match self.call(&IpcRequest::ScreenFrame { pts_us, key, data }).await? {
+            IpcReply::KeyframeWanted(k) => Ok(k),
+            other => bail!("unexpected reply: {other:?}"),
+        }
     }
 
     pub async fn next_event(&mut self) -> Result<NodeEvent> {

@@ -154,7 +154,18 @@ class _Live extends StatelessWidget {
   Widget build(BuildContext context) {
     final from = state.playingFrom.map(state.nameOf).toList();
     final camera = state.cameraTo;
+    final screen = state.screenTo;
     return Column(children: [
+      if (screen != null)
+        Padding(
+          padding: const EdgeInsets.only(top: 14),
+          child: _LiveBanner(
+            icon: CupertinoIcons.rectangle_on_rectangle,
+            color: Ic.live,
+            text: 'Screen shared with ${state.nameOf(screen)}',
+            onStop: state.stopScreen,
+          ),
+        ),
       if (camera != null)
         Padding(
           padding: const EdgeInsets.only(top: 14),
@@ -235,7 +246,7 @@ class _ThisPhoneCard extends StatelessWidget {
             AnimatedSize(
               duration: const Duration(milliseconds: 250),
               curve: Curves.easeOutCubic,
-              child: state.playingFrom.isEmpty && state.cameraTo == null
+              child: state.playingFrom.isEmpty && state.cameraTo == null && state.screenTo == null
                   ? const SizedBox(width: double.infinity)
                   : _Live(state: state),
             ),

@@ -12,6 +12,7 @@ use ic_app::{daemon, ipc};
 use ic_core::{human_bytes, Node};
 use ic_platform_windows::{dialogs, Tray, TrayAction, TrayDevice, TrayState};
 use ic_proto::ipc::{DeviceView, FileOfferInfo, NodeEvent, PairPrompt};
+use ic_proto::ScreenOpts;
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, error, info};
 
@@ -112,7 +113,11 @@ async fn run(settings: daemon::Settings, ipc_name: String) -> Result<()> {
         sound_to: Mutex::default(),
         cameras: Mutex::default(),
         ipc_name,
+        sharers: Mutex::default(),
+        screen_prompts: Mutex::default(),
     }));
+    // This PC can share its screen when the helper is installed.
+    node.set_screen_source(helper_exe().is_ok());
     app.refresh();
     let s = node.status();
     info!("tray started as \"{}\" ({} paired)", s.device.name, s.paired);
@@ -136,6 +141,10 @@ async fn run(settings: daemon::Settings, ipc_name: String) -> Result<()> {
     }
     info!("quitting");
     node.shutdown().await;
+    let sharing: Vec<String> = app.sharers.lock().unwrap().keys().cloned().collect();
+    for id in sharing {
+        app.stop_sharer(&id);
+    }
     app.tray.close();
     Ok(())
 }
@@ -190,6 +199,19 @@ struct Inner {
     cameras: Mutex<HashSet<String>>,
     /// The core's IPC name, for the camera viewer.
     ipc_name: String,
+    /// Screen sharers running (one process per device), by device id.
+    sharers: Mutex<HashMap<String, std::process::Child>>,
+    /// Open "Share this PC's screen?" questions: device id → window title.
+    screen_prompts: Mutex<HashMap<String, String>>,
+}
+
+/// The video helper next to this program: viewers and the screen sharer.
+fn helper_exe() -> Result<PathBuf> {
+    let exe = std::env::current_exe()?.with_file_name("intercourse-viewer.exe");
+    if !exe.exists() {
+        bail!("{} is missing; reinstall Intercourse", exe.display());
+    }
+    Ok(exe)
 }
 
 #[derive(Clone)]
@@ -227,6 +249,7 @@ impl App {
             row: control.row,
             controlling: control.controlling.as_ref().map(name_of),
             controlled_by: control.controlled_by.as_ref().map(name_of),
+            sharing_with: self.node.screen_shared_with(),
             paired: devices.iter().filter(|d| d.paired).map(tray_device).collect(),
             nearby: devices.iter().filter(|d| !d.paired).map(tray_device).collect(),
             clipboard: self.node.clipboard_sync_enabled(),
@@ -329,6 +352,26 @@ impl App {
             }
             NodeEvent::ControlNotice { message, .. } => {
                 self.tray.notify("Mouse and keyboard", &message, None)
+            }
+            NodeEvent::ScreenWanted { device, name, opts: Some(opts), ask } => {
+                self.screen_wanted(device, name, opts, ask)
+            }
+            NodeEvent::ScreenWanted { device, opts: None, .. } => {
+                self.close_screen_prompt(&device);
+                self.stop_sharer(&device);
+            }
+            NodeEvent::Screen { device, live, sending: true } => {
+                let name = self.device_name(&device);
+                if live {
+                    self.tray.notify(
+                        &format!("Sharing this PC's screen with {name}"),
+                        "Stop it any time from the Intercourse menu.",
+                        None,
+                    );
+                } else {
+                    self.stop_sharer(&device);
+                    self.tray.notify(&format!("Stopped sharing with {name}"), "", None);
+                }
             }
             _ => {}
         }
@@ -471,6 +514,19 @@ impl App {
                 }
                 self.refresh();
             }
+            TrayAction::ViewScreen(id) => {
+                if let Err(e) = self.open_viewer(&["--screen", &id]) {
+                    self.tray.notify("Couldn't show the screen", &format!("{e:#}"), None);
+                }
+            }
+            TrayAction::StopSharing(id) => {
+                self.stop_sharer(&id);
+                let me = self.node.me().name;
+                tokio::spawn(async move {
+                    app.node.screen_stopped(&id, Some(format!("{me} stopped sharing."))).await;
+                    app.refresh();
+                });
+            }
             TrayAction::Quit => {}
         }
     }
@@ -478,14 +534,92 @@ impl App {
     /// The camera viewer is a program of its own: its decoder's memory goes
     /// away with its window.
     fn open_camera(&self, id: &str) -> Result<()> {
-        let exe = std::env::current_exe()?.with_file_name("intercourse-viewer.exe");
-        if !exe.exists() {
-            bail!("{} is missing; reinstall Intercourse", exe.display());
-        }
+        self.open_viewer(&[id])
+    }
+
+    fn open_viewer(&self, args: &[&str]) -> Result<()> {
+        let exe = helper_exe()?;
         std::process::Command::new(&exe)
-            .args(["--ipc", &self.ipc_name, id])
+            .args(["--ipc", &self.ipc_name])
+            .args(args)
             .spawn()
             .with_context(|| format!("can't start {}", exe.display()))?;
         Ok(())
+    }
+
+    // ----- sharing this PC's screen (PRD F7) -----------------------------------
+
+    /// A device wants to see this screen (or new options for one that does).
+    fn screen_wanted(&self, id: String, name: String, opts: ScreenOpts, ask: bool) {
+        if !ask {
+            return self.start_sharer(&id, opts);
+        }
+        if self.screen_prompts.lock().unwrap().contains_key(&id) {
+            return; // already asking
+        }
+        let title = format!("Share Screen with {name}");
+        self.screen_prompts.lock().unwrap().insert(id.clone(), title.clone());
+        let app = self.clone();
+        let rt = tokio::runtime::Handle::current();
+        std::thread::spawn(move || {
+            let yes = dialogs::ask(
+                &title,
+                &format!("Share this PC's screen with {name}?"),
+                &format!("{name} will see everything on this screen until you stop sharing."),
+                "Share",
+                "Don't Share",
+            );
+            if app.screen_prompts.lock().unwrap().remove(&id).is_none() {
+                return; // closed because the request ended
+            }
+            if yes {
+                app.start_sharer(&id, opts);
+            } else {
+                let me = app.node.me().name;
+                rt.spawn(
+                    async move { app.node.screen_stopped(&id, Some(format!("Declined on {me}."))).await },
+                );
+            }
+        });
+    }
+
+    fn close_screen_prompt(&self, id: &str) {
+        if let Some(title) = self.screen_prompts.lock().unwrap().remove(id) {
+            std::thread::spawn(move || dialogs::dismiss(&title));
+        }
+    }
+
+    /// Starts the sharer for `id` (again, with new options if it runs).
+    fn start_sharer(&self, id: &str, opts: ScreenOpts) {
+        self.stop_sharer(id);
+        let started = helper_exe().and_then(|exe| {
+            std::process::Command::new(&exe)
+                .args(["--ipc", &self.ipc_name, "--share", id])
+                .args(["--monitor", &opts.monitor.to_string()])
+                .args(["--height", &opts.max_height.to_string()])
+                .args(["--fps", &opts.fps.to_string()])
+                .spawn()
+                .with_context(|| format!("can't start {}", exe.display()))
+        });
+        match started {
+            Ok(child) => {
+                info!("sharing the screen with {}", self.device_name(id));
+                self.sharers.lock().unwrap().insert(id.to_string(), child);
+            }
+            Err(e) => {
+                let (app, id) = (self.clone(), id.to_string());
+                tokio::spawn(async move {
+                    app.node.screen_stopped(&id, Some(format!("Sharing couldn't start: {e:#}"))).await
+                });
+            }
+        }
+    }
+
+    fn stop_sharer(&self, id: &str) {
+        let child = self.sharers.lock().unwrap().remove(id);
+        if let Some(mut child) = child {
+            let _ = child.kill();
+            std::thread::spawn(move || child.wait());
+        }
     }
 }

@@ -54,6 +54,9 @@ class AppState extends ChangeNotifier {
   String? cameraTo;
   bool cameraMic = false;
 
+  /// The device this phone's screen is shared with now, if any.
+  String? screenTo;
+
   /// Short messages for a toast ("Paired with Desktop").
   final _toasts = StreamController<String>.broadcast();
   Stream<String> get toasts => _toasts.stream;
@@ -106,6 +109,8 @@ class AppState extends ChangeNotifier {
       final cam = await CoreChannel.call<Map<Object?, Object?>>('cameraState');
       cameraTo = cam?['device'] as String?;
       cameraMic = cam?['mic'] == true;
+      final screen = await CoreChannel.call<Map<Object?, Object?>>('screenState');
+      screenTo = screen?['device'] as String?;
       problem = null;
     } catch (e) {
       problem = e is PlatformException ? (e.message ?? e.code) : e.toString();
@@ -213,6 +218,16 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Stops sharing this phone's screen.
+  Future<void> stopScreen() async {
+    screenTo = null;
+    notifyListeners();
+    await CoreChannel.call<void>('stopScreen');
+  }
+
+  /// Shows a PC's screen on this phone, full screen. It asks the PC first.
+  Future<String?> viewScreen(String id) => _try(() => CoreChannel.call<Object?>('viewScreen', id));
+
   /// Opens the system file picker, then sends what the user chose.
   Future<String?> sendFiles(String deviceId) => _try(() => CoreChannel.call<String>('sendFiles', deviceId));
 
@@ -283,6 +298,14 @@ class AppState extends ChangeNotifier {
             unawaited(_refreshCamera()); // for the mic
           } else if (cameraTo == v['device']) {
             cameraTo = null;
+          }
+        }
+      case 'Screen':
+        if (v['sending'] == true) {
+          if (v['live'] == true) {
+            screenTo = v['device'] as String;
+          } else if (screenTo == v['device']) {
+            screenTo = null;
           }
         }
       case 'ClipReceived':

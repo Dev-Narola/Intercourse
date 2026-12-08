@@ -4,7 +4,6 @@
 
 mod api;
 pub mod audio;
-pub mod camera;
 pub mod config;
 pub mod identity;
 pub mod input;
@@ -12,6 +11,7 @@ pub mod node;
 mod pairing;
 mod transfers;
 pub mod trust;
+pub mod video;
 
 pub use ic_proto as proto;
 pub use node::{Node, NodeOptions};

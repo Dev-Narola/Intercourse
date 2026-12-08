@@ -63,8 +63,11 @@ impl Node {
                     self.set_sound_follow(on)?;
                     IpcReply::Sound(self.sound_info())
                 }
-                IpcRequest::WatchCamera { .. } | IpcRequest::CameraOptions { .. } => {
-                    anyhow::bail!("a camera needs a connection of its own (see the IPC server)")
+                IpcRequest::WatchCamera { .. }
+                | IpcRequest::CameraOptions { .. }
+                | IpcRequest::WatchScreen { .. }
+                | IpcRequest::ScreenOptions { .. } => {
+                    anyhow::bail!("a video feed needs a connection of its own (see the IPC server)")
                 }
                 IpcRequest::CameraStarted { device, width, height, mic } => {
                     self.camera_started(&device, width, height, mic).await?;
@@ -81,6 +84,17 @@ impl Node {
                 }
                 IpcRequest::SetScreen { screen } => {
                     self.set_local_screen(screen);
+                    IpcReply::Ok
+                }
+                IpcRequest::ScreenStarted { device, width, height } => {
+                    self.screen_started(&device, width, height).await?;
+                    IpcReply::Ok
+                }
+                IpcRequest::ScreenFrame { pts_us, key, data } => {
+                    IpcReply::KeyframeWanted(self.screen_frame(&data, pts_us, key)?)
+                }
+                IpcRequest::ScreenStopped { device, message } => {
+                    self.screen_stopped(&device, message).await;
                     IpcReply::Ok
                 }
             })

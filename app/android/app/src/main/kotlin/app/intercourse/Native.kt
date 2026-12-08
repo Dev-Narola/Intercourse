@@ -42,5 +42,30 @@ object Native {
      */
     @JvmStatic external fun setControlReady(whyNot: String?)
 
+    /**
+     * One output buffer of the encoder recording this phone's screen, as for [videoFrame].
+     * 1: make a keyframe now; 0: fine; -1: sharing ended, stop recording.
+     */
+    @JvmStatic external fun screenFrame(buffer: ByteBuffer, offset: Int, size: Int, ptsUs: Long, flags: Int): Int
+
+    /**
+     * Asks a device for its screen (`optsJson`: `{"monitor":0,"max_height":1080,"fps":30}`).
+     * Returns `{"id":5}` for [nextVideo], or `{"Error":"..."}`.
+     */
+    @JvmStatic external fun watchScreen(device: String, optsJson: String): String
+
+    /**
+     * The next thing to show, or null after the timeout. A frame is
+     * `0, key, ptsUs (8 bytes, big-endian), rotation (2), H.264...`; anything else is
+     * `1` and JSON: `"Waiting"`, `{"Started":{"width":..,"height":..}}` or `{"Stopped":{"message":".."}}`.
+     */
+    @JvmStatic external fun nextVideo(id: Long, timeoutMs: Int): ByteArray?
+
+    /** Another quality or monitor for a picture being shown. Null on success, else the error. */
+    @JvmStatic external fun videoOptions(id: Long, optsJson: String): String?
+
+    /** The viewer closed. */
+    @JvmStatic external fun unwatchVideo(id: Long)
+
     @JvmStatic external fun stop()
 }
