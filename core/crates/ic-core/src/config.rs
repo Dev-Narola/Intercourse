@@ -27,6 +27,9 @@ pub struct Config {
     pub downloads: Option<PathBuf>,
     /// Send this device's sound to whichever paired device has earbuds connected.
     pub sound_follow: bool,
+    /// Device ids left to right, this one included: where this PC's mouse
+    /// goes past its left and right edges. Empty: nowhere.
+    pub layout: Vec<String>,
 }
 
 impl Default for Config {
@@ -39,6 +42,7 @@ impl Default for Config {
             clipboard: true,
             downloads: None,
             sound_follow: true,
+            layout: Vec::new(),
         }
     }
 }

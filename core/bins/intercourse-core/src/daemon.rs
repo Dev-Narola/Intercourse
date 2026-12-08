@@ -84,9 +84,35 @@ fn start_audio_and_state(node: &Node) {
             if let Ok(state) = tokio::task::spawn_blocking(ic_platform_windows::state::local_state).await {
                 node.set_local_state(state);
             }
+            // Monitors come and go.
+            node.set_local_screen(ic_platform_windows::input::screen_info());
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
     });
+}
+
+/// One mouse and keyboard: this PC's own go to the device next to it, and
+/// other PCs' can control this one.
+#[cfg(windows)]
+fn start_input(node: &Node) {
+    use ic_platform_windows::input;
+    use std::sync::Arc;
+
+    node.set_local_screen(input::screen_info());
+    node.set_input_injector(Arc::new(input::SendInputInjector::default()));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    match input::start_capture(tx) {
+        Ok(capture) => {
+            node.set_input_capture(Arc::new(capture));
+            let node = node.clone();
+            tokio::spawn(async move {
+                while let Some(ev) = rx.recv().await {
+                    node.local_input(ev);
+                }
+            });
+        }
+        Err(e) => tracing::warn!("mouse sharing is unavailable: {e:#}"),
+    }
 }
 
 /// Starts everything and serves local clients in the background. Fails with
@@ -130,6 +156,8 @@ pub async fn start(settings: Settings, ipc_name: &str) -> Result<Node> {
     start_clipboard(&node);
     #[cfg(windows)]
     start_audio_and_state(&node);
+    #[cfg(windows)]
+    start_input(&node);
     tokio::spawn(listener.serve(node.clone()));
     Ok(node)
 }

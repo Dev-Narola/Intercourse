@@ -74,6 +74,15 @@ impl Node {
                     self.camera_stopped(&device, message).await;
                     IpcReply::Ok
                 }
+                IpcRequest::ControlStatus => IpcReply::Control(self.control_info()),
+                IpcRequest::SetLayout { row } => {
+                    self.set_layout(&row)?;
+                    IpcReply::Control(self.control_info())
+                }
+                IpcRequest::SetScreen { screen } => {
+                    self.set_local_screen(screen);
+                    IpcReply::Ok
+                }
             })
         }
         .await;

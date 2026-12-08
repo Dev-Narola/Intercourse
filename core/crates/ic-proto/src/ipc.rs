@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{CameraOpts, DeviceInfo, DeviceState, Permissions};
+use crate::{CameraOpts, DeviceInfo, DeviceState, Permissions, ScreenInfo};
 
 /// A device as the UI sees it: paired or just discovered, online or not.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -69,6 +69,18 @@ pub struct SoundInfo {
     pub follow: bool,
     /// Devices whose sound is playing here.
     pub playing_from: Vec<String>,
+}
+
+/// One mouse and keyboard (PRD F2).
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct ControlInfo {
+    /// Where the devices are, left to right (ids; this device included).
+    /// The cursor crosses at the side edges.
+    pub row: Vec<String>,
+    /// The device this one's mouse and keyboard control now, if any.
+    pub controlling: Option<String>,
+    /// The device whose mouse and keyboard control this one now, if any.
+    pub controlled_by: Option<String>,
 }
 
 /// What a camera viewer receives after `IpcRequest::WatchCamera`.
@@ -159,6 +171,13 @@ pub enum NodeEvent {
         live: bool,
         sending: bool,
     },
+    /// The mouse and keyboard moved to another device, or the row changed.
+    Control(ControlInfo),
+    /// Why the cursor didn't go to `device` ("Unlock Phone first").
+    ControlNotice {
+        device: String,
+        message: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -238,6 +257,16 @@ pub enum IpcRequest {
         device: String,
         message: Option<String>,
     },
+    ControlStatus,
+    /// Where the devices are, left to right (ids or names; this device
+    /// included). Devices left out can't be reached with the mouse.
+    SetLayout {
+        row: Vec<String>,
+    },
+    /// (Phone app) This device's screen, for the shared cursor.
+    SetScreen {
+        screen: ScreenInfo,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -251,6 +280,7 @@ pub enum IpcReply {
     TransferStarted { transfer_id: u64 },
     Sound(SoundInfo),
     Camera(CameraFeed),
+    Control(ControlInfo),
 }
 
 #[cfg(test)]
@@ -295,6 +325,12 @@ mod tests {
                 opts: Some(CameraOpts::default()),
                 ask: true,
             }),
+            IpcReply::Control(ControlInfo {
+                row: vec!["a".into(), "b".into()],
+                controlling: Some("b".into()),
+                controlled_by: None,
+            }),
+            IpcReply::Event(NodeEvent::ControlNotice { device: "b".into(), message: "Unlock it".into() }),
         ];
         for r in replies {
             assert_eq!(decode::<IpcReply>(&encode(&r).unwrap()).unwrap(), r);

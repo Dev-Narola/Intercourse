@@ -33,6 +33,9 @@ Commands:
   sound <device>|here  Play this PC's sound on a device, or back here
   sound follow on|off  Send sound to whichever device has earbuds in
   camera <device> [file]   Save a phone's camera as H.264 (default camera.h264)
+  layout               Where the devices are, for the shared mouse
+  layout <device>...   Set them left to right, this PC included
+                       (e.g. layout Laptop Desktop Phone)
   watch               Print what happens, live
 
 Options (for `run`):
@@ -73,6 +76,7 @@ enum Command {
     FileDecide(Option<u64>, bool),
     Sound(cli::SoundCmd),
     Camera(String, String),
+    Layout(Vec<String>),
     Watch,
     Help,
     Version,
@@ -143,6 +147,7 @@ fn parse(args: Vec<String>) -> Result<(Opts, Command)> {
         Some("camera") => {
             Command::Camera(arg(1, "device")?, words.get(2).cloned().unwrap_or_else(|| "camera.h264".into()))
         }
+        Some("layout") | Some("row") => Command::Layout(words[1..].to_vec()),
         Some("watch") => Command::Watch,
         Some("help") => Command::Help,
         Some(other) => bail!("unknown command \"{other}\""),
@@ -179,6 +184,7 @@ fn main() {
             Command::FileDecide(id, accept) => cli::file_decide(&ipc, id, accept).await,
             Command::Sound(cmd) => cli::sound(&ipc, cmd).await,
             Command::Camera(device, out) => cli::camera(&ipc, &device, &out).await,
+            Command::Layout(row) => cli::layout(&ipc, &row).await,
             Command::Watch => cli::watch(&ipc).await,
             Command::Help => {
                 print!("{USAGE}");

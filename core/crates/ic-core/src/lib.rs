@@ -7,6 +7,7 @@ pub mod audio;
 pub mod camera;
 pub mod config;
 pub mod identity;
+pub mod input;
 pub mod node;
 mod pairing;
 mod transfers;

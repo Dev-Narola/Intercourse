@@ -76,7 +76,7 @@ pub struct Node {
 pub(crate) struct Inner {
     pub(crate) identity: Identity,
     me: RwLock<DeviceInfo>,
-    data_dir: PathBuf,
+    pub(crate) data_dir: PathBuf,
     pub(crate) config: Mutex<Config>,
     pub(crate) endpoint: quinn::Endpoint,
     port: u16,
@@ -94,6 +94,7 @@ pub(crate) struct Inner {
     pub(crate) transfers: Mutex<crate::transfers::Transfers>,
     pub(crate) audio: Mutex<crate::audio::AudioState>,
     pub(crate) camera: Mutex<crate::camera::CameraState>,
+    pub(crate) input: Mutex<crate::input::InputState>,
 }
 
 pub(crate) struct PendingPair {
@@ -205,6 +206,7 @@ impl Node {
                 transfers: Mutex::new(Default::default()),
                 audio: Mutex::new(Default::default()),
                 camera: Mutex::new(Default::default()),
+                input: Mutex::new(Default::default()),
                 shutdown,
             }),
         };
@@ -400,6 +402,18 @@ impl Node {
         self.inner.trust.lock().unwrap().get(id).map(|d| d.perms.clone())
     }
 
+    /// What an online paired device last said about itself (locked, ...).
+    pub(crate) fn peer_state(&self, id: &str) -> Option<DeviceState> {
+        self.inner.peers.lock().unwrap().get(id).and_then(|p| p.state.clone())
+    }
+
+    pub(crate) fn peer_platform(&self, id: &str) -> Option<Platform> {
+        if let Some(p) = self.inner.peers.lock().unwrap().get(id) {
+            return Some(p.info.platform);
+        }
+        self.inner.trust.lock().unwrap().get(id).map(|d| d.platform)
+    }
+
     /// Announce ourselves and ask everyone nearby to answer, for the next minute.
     pub fn discover(&self) {
         *self.inner.discover_until.lock().unwrap() = Some(Instant::now() + DISCOVER_FOR);
@@ -484,6 +498,7 @@ impl Node {
     }
 
     pub async fn shutdown(&self) {
+        self.input_shutdown();
         self.camera_shutdown();
         self.audio_shutdown();
         let _ = self.inner.shutdown.send(true);
@@ -556,6 +571,7 @@ impl Node {
             self.transfers_peer_gone(id);
             self.audio_peer_gone(id);
             self.camera_peer_gone(id);
+            self.input_peer_gone(id);
             self.emit(NodeEvent::Unpaired { id: d.id, name: d.name });
         }
     }
@@ -700,6 +716,7 @@ impl Node {
             });
         }
         self.camera_peer_back(&id);
+        self.input_peer_back(&id);
         if !was_online {
             info!("{} is online ({addr})", info.name);
             self.emit(NodeEvent::DeviceOnline { id, name: info.name });
@@ -749,6 +766,7 @@ impl Node {
                     p.state = Some(state.clone());
                 }
                 self.on_peer_state(id, &state);
+                self.input_peer_state(id, &state);
                 self.emit(NodeEvent::DeviceState { id: id.to_string(), state });
             }
             m @ (Msg::AudioStart { .. }
@@ -759,6 +777,13 @@ impl Node {
             m @ (Msg::CameraWant { .. } | Msg::CameraState { .. } | Msg::KeyframeWant) => {
                 self.on_camera_msg(id, m)
             }
+            m @ (Msg::Screen(_)
+            | Msg::InputEnter { .. }
+            | Msg::InputLeave
+            | Msg::InputButton { .. }
+            | Msg::InputWheel { .. }
+            | Msg::InputKey { .. }
+            | Msg::InputRefused { .. }) => self.on_input_msg(id, m),
             Msg::Unpair => self.forget(id),
             Msg::Clip(clip) => self.on_remote_clip(id, clip),
             Msg::FileOffer(offer) => self.on_file_offer(id, offer),
@@ -802,6 +827,7 @@ impl Node {
             self.transfers_peer_gone(id);
             self.audio_peer_gone(id);
             self.camera_peer_gone(id);
+            self.input_peer_gone(id);
             self.emit(NodeEvent::DeviceOffline { id: id.to_string(), name });
         }
     }

@@ -25,6 +25,7 @@ async fn start(name: &str, dir: PathBuf) -> Node {
         clipboard: true,
         downloads: Some(dir.join("Downloads")),
         sound_follow: true,
+        layout: Vec::new(),
     };
     let opts = NodeOptions { data_dir: dir, config, keys: Box::new(PlainKeys), bind_ip: Ipv4Addr::LOCALHOST };
     Node::start(opts).await.expect("node starts")
@@ -573,4 +574,187 @@ async fn stranger_is_refused() {
         other => panic!("unexpected close: {other:?}"),
     }
     assert!(a.devices().is_empty());
+}
+
+/// One `set_captured` call: captured, and where the cursor was put back.
+type CaptureCall = (bool, Option<(i32, i32)>);
+
+/// A PC's low-level hooks, pretend: remembers what the node asked of it.
+#[derive(Default)]
+struct FakeCapture {
+    calls: std::sync::Mutex<Vec<CaptureCall>>,
+}
+
+impl ic_core::input::InputCapture for FakeCapture {
+    fn set_captured(&self, captured: bool, at: Option<(i32, i32)>) {
+        self.calls.lock().unwrap().push((captured, at));
+    }
+    fn screen(&self) -> (i32, i32, u32, u32) {
+        (0, 0, 1920, 1080)
+    }
+}
+
+/// A controlled device, pretend: remembers the input it got.
+#[derive(Default)]
+struct FakeInjector {
+    got: std::sync::Mutex<Vec<ic_proto::InputEvent>>,
+    not_ready: std::sync::Mutex<Option<String>>,
+}
+
+impl ic_core::input::InputInjector for FakeInjector {
+    fn ready(&self) -> anyhow::Result<()> {
+        match self.not_ready.lock().unwrap().clone() {
+            Some(why) => anyhow::bail!(why),
+            None => Ok(()),
+        }
+    }
+    fn inject(&self, ev: &ic_proto::InputEvent) {
+        self.got.lock().unwrap().push(ev.clone());
+    }
+}
+
+impl FakeInjector {
+    fn last(&self) -> Option<ic_proto::InputEvent> {
+        self.got.lock().unwrap().last().cloned()
+    }
+    fn has(&self, ev: &ic_proto::InputEvent) -> bool {
+        self.got.lock().unwrap().contains(ev)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_mouse_and_keyboard_for_a_row_of_devices() {
+    use ic_core::input::{Hotkey, LocalInput};
+    use ic_proto::{DeviceState, InputEvent, MouseButton, ScreenInfo};
+    use std::sync::Arc;
+
+    let pc = node("PC").await;
+    let laptop = node("Laptop").await;
+    let phone = node("Phone").await;
+    pair(&pc, &laptop).await;
+    pair(&pc, &phone).await;
+    let capture = Arc::new(FakeCapture::default());
+    pc.set_input_capture(capture.clone());
+    pc.set_local_screen(ScreenInfo { width: 1920, height: 1080, scale_pct: 100 });
+    let on_laptop = Arc::new(FakeInjector::default());
+    laptop.set_input_injector(on_laptop.clone());
+    laptop.set_local_screen(ScreenInfo { width: 1280, height: 800, scale_pct: 100 });
+    let on_phone = Arc::new(FakeInjector::default());
+    *on_phone.not_ready.lock().unwrap() = Some("Turn on Intercourse in Accessibility first.".into());
+    phone.set_input_injector(on_phone.clone());
+    phone.set_local_screen(ScreenInfo { width: 1080, height: 2400, scale_pct: 200 });
+    let awake = DeviceState { screen_on: true, ..Default::default() };
+    phone.set_local_state(awake.clone());
+
+    // Nothing next to the PC yet: the edge is just an edge.
+    pc.local_input(LocalInput::Edge { right: true, frac: 500 });
+    assert_eq!(pc.control_info().controlling, None);
+
+    // Laptop, then the phone, to the right of the PC.
+    pc.set_layout(&["PC".into(), "Laptop".into(), phone.id()]).unwrap();
+    assert_eq!(pc.control_info().row, vec![pc.id(), laptop.id(), phone.id()]);
+    let mut ev = pc.subscribe();
+    eventually("the mouse goes to the laptop", || {
+        pc.local_input(LocalInput::Edge { right: true, frac: 500 });
+        pc.control_info().controlling == Some(laptop.id())
+    })
+    .await;
+    assert_eq!(capture.calls.lock().unwrap().last(), Some(&(true, None)), "the PC's mouse is taken");
+    eventually("it arrives at the laptop's left edge", || on_laptop.has(&InputEvent::Enter { x: 0, y: 399 }))
+        .await;
+    eventually("the laptop knows", || laptop.control_info().controlled_by == Some(pc.id())).await;
+
+    // Moves, clicks and keys.
+    pc.local_input(LocalInput::Move { dx: 100, dy: 10 });
+    eventually("it moves", || on_laptop.last() == Some(InputEvent::Move { x: 100, y: 409 })).await;
+    pc.local_input(LocalInput::Button { button: MouseButton::Left, down: true });
+    pc.local_input(LocalInput::Button { button: MouseButton::Left, down: false });
+    pc.local_input(LocalInput::Wheel { dx: 0, dy: -120 });
+    pc.local_input(LocalInput::Key { key: 0x04, down: true, text: Some("a".into()) });
+    let key = InputEvent::Key { key: 0x04, down: true, text: Some("a".into()) };
+    eventually("the key arrives", || on_laptop.has(&key)).await;
+    {
+        let got = on_laptop.got.lock().unwrap();
+        let i = got
+            .iter()
+            .position(|e| *e == InputEvent::Button { button: MouseButton::Left, down: true })
+            .unwrap();
+        assert_eq!(got[i + 1], InputEvent::Button { button: MouseButton::Left, down: false }, "in order");
+        assert_eq!(got[i + 2], InputEvent::Wheel { dx: 0, dy: -120 });
+    }
+
+    // On past the laptop's right edge: the phone isn't set up, so the mouse comes home.
+    pc.local_input(LocalInput::Move { dx: 5000, dy: 0 });
+    next(
+        &mut ev,
+        "a notice",
+        |e| matches!(e, NodeEvent::ControlNotice { message, .. } if message.contains("Accessibility")),
+    )
+    .await;
+    eventually("home", || pc.control_info().controlling.is_none()).await;
+    assert_eq!(capture.calls.lock().unwrap().last(), Some(&(false, Some((960, 540)))), "back in the middle");
+    eventually("the laptop lets go", || on_laptop.last() == Some(InputEvent::Leave)).await;
+
+    // Set up, but locked: the cursor stays on the laptop, at its edge.
+    *on_phone.not_ready.lock().unwrap() = None;
+    phone.set_local_state(DeviceState { locked: true, ..awake.clone() });
+    eventually("the PC knows the phone is locked", || {
+        pc.devices().iter().any(|d| d.info.id == phone.id() && d.state.as_ref().is_some_and(|s| s.locked))
+    })
+    .await;
+    pc.local_input(LocalInput::Edge { right: true, frac: 0 });
+    pc.local_input(LocalInput::Move { dx: 5000, dy: 0 });
+    next(
+        &mut ev,
+        "unlock first",
+        |e| matches!(e, NodeEvent::ControlNotice { message, .. } if message == "Unlock Phone first."),
+    )
+    .await;
+    assert_eq!(pc.control_info().controlling, Some(laptop.id()));
+
+    // Unlocked: on to the phone, at its left edge, top (moves are scaled to its pixels).
+    phone.set_local_state(awake.clone());
+    eventually("the mouse goes to the phone", || {
+        pc.local_input(LocalInput::Move { dx: 50, dy: 0 });
+        pc.control_info().controlling == Some(phone.id())
+    })
+    .await;
+    eventually("it arrives on the phone", || on_phone.has(&InputEvent::Enter { x: 0, y: 0 })).await;
+    pc.local_input(LocalInput::Move { dx: 10, dy: 10 });
+    eventually("twice as far on the phone", || on_phone.last() == Some(InputEvent::Move { x: 20, y: 20 }))
+        .await;
+
+    // Back left: the laptop again, at its right edge.
+    pc.local_input(LocalInput::Move { dx: -100, dy: 0 });
+    eventually("back on the laptop", || pc.control_info().controlling == Some(laptop.id())).await;
+    eventually("at its right edge", || {
+        on_laptop.got.lock().unwrap().iter().any(|e| matches!(e, InputEvent::Enter { x: 1279, .. }))
+    })
+    .await;
+    eventually("the phone lets go", || on_phone.last() == Some(InputEvent::Leave)).await;
+
+    // Further left: home, at the PC's right edge.
+    pc.local_input(LocalInput::Move { dx: -5000, dy: 0 });
+    eventually("home", || pc.control_info().controlling.is_none()).await;
+    let (captured, at) = *capture.calls.lock().unwrap().last().unwrap();
+    assert!(!captured && at.is_some_and(|(x, _)| x == 1918), "{at:?}");
+
+    // Hotkeys: straight to the laptop's middle, and home.
+    pc.local_input(LocalInput::Hotkey(Hotkey::Right));
+    eventually("hotkey right", || on_laptop.has(&InputEvent::Enter { x: 640, y: 400 })).await;
+    pc.local_input(LocalInput::Hotkey(Hotkey::Home));
+    eventually("hotkey home", || pc.control_info().controlling.is_none()).await;
+
+    // The laptop doesn't let the PC control it.
+    let mut perms = laptop.permissions(&pc.id()).unwrap();
+    perms.control = false;
+    laptop.set_permissions(&pc.id(), perms).unwrap();
+    pc.local_input(LocalInput::Edge { right: true, frac: 500 });
+    next(
+        &mut ev,
+        "refused",
+        |e| matches!(e, NodeEvent::ControlNotice { message, .. } if message.contains("doesn't let")),
+    )
+    .await;
+    eventually("home again", || pc.control_info().controlling.is_none()).await;
 }

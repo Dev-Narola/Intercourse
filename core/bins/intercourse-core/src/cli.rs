@@ -426,5 +426,44 @@ fn print_event(e: &NodeEvent) {
             Some(id) => println!("sound     plays on {}", short(id)),
             None => println!("sound     plays here"),
         },
+        NodeEvent::Control(c) => match (&c.controlling, &c.controlled_by) {
+            (Some(id), _) => println!("mouse     controls {}", short(id)),
+            (None, Some(id)) => println!("mouse     controlled by {}", short(id)),
+            (None, None) => println!("mouse     here"),
+        },
+        NodeEvent::ControlNotice { message, .. } => println!("mouse     {message}"),
     }
+}
+
+/// Shows or sets where the devices are, left to right.
+pub async fn layout(ipc: &str, row: &[String]) -> Result<()> {
+    let mut c = Client::connect(ipc).await?;
+    let req =
+        if row.is_empty() { IpcRequest::ControlStatus } else { IpcRequest::SetLayout { row: row.to_vec() } };
+    let IpcReply::Control(info) = c.call(&req).await? else { bail!("unexpected reply") };
+    let IpcReply::Devices(devices) = c.call(&IpcRequest::Devices).await? else { bail!("unexpected reply") };
+    let IpcReply::Status(status) = c.call(&IpcRequest::Status).await? else { bail!("unexpected reply") };
+    let name = |id: &String| {
+        if *id == status.device.id {
+            format!("[{}]", status.device.name)
+        } else {
+            devices
+                .iter()
+                .find(|d| d.info.id == *id)
+                .map_or_else(|| short(id).to_string(), |d| d.info.name.clone())
+        }
+    };
+    if info.row.len() < 2 {
+        println!(
+            "No devices next to this one yet. Example: intercourse-core layout \"{}\" Phone",
+            status.device.name
+        );
+    } else {
+        println!("Left to right: {}", info.row.iter().map(name).collect::<Vec<_>>().join("  |  "));
+        println!("Push the mouse past a side edge to move on; Ctrl+Alt+Shift+H brings it back.");
+    }
+    if let Some(id) = &info.controlling {
+        println!("The mouse and keyboard are on {} now.", name(id));
+    }
+    Ok(())
 }

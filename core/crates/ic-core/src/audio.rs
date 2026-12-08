@@ -351,6 +351,10 @@ impl Node {
     /// Reads datagrams from one session until it closes.
     pub(crate) async fn datagram_loop(self, peer: String, conn: quinn::Connection) {
         while let Ok(d) = conn.read_datagram().await {
+            if let Some((seq, x, y)) = datagram::parse_pointer(&d) {
+                self.on_pointer(&peer, seq, x, y);
+                continue;
+            }
             let Some((stream, seq, samples)) = datagram::parse_audio(&d) else { continue };
             let mic = stream & datagram::MIC_STREAM != 0;
             let mixer = {

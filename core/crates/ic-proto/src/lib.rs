@@ -231,6 +231,58 @@ impl Default for CameraOpts {
     }
 }
 
+/// A device's screen, for sharing the mouse (PRD F2): its whole desktop (all
+/// monitors) in pixels, and how big its pixels are (`scale_pct`: 100 = a
+/// 96-dpi PC pixel, 275 = a phone at 2.75× density), so the cursor moves at
+/// the same speed everywhere.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScreenInfo {
+    pub width: u32,
+    pub height: u32,
+    pub scale_pct: u16,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+}
+
+/// Mouse and keyboard input as a controlled device applies it (from
+/// `InputEnter`, pointer datagrams, `InputButton`, ...).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub enum InputEvent {
+    /// The cursor arrived at (x, y) on this screen.
+    Enter {
+        x: u32,
+        y: u32,
+    },
+    Move {
+        x: u32,
+        y: u32,
+    },
+    Button {
+        button: MouseButton,
+        down: bool,
+    },
+    /// In 1/120ths of a notch; positive = up / right.
+    Wheel {
+        dx: i32,
+        dy: i32,
+    },
+    /// `key`: USB HID usage (keyboard page). `text`: what it types, on key down.
+    Key {
+        key: u16,
+        down: bool,
+        text: Option<String>,
+    },
+    /// The cursor left: release whatever is held.
+    Leave,
+}
+
 /// Video frames on a video stream: a 13-byte header (data length `u32` LE,
 /// flags `u8`, presentation time in microseconds `u64` LE), then the data.
 ///
@@ -328,6 +380,37 @@ pub enum Msg {
     MicStop {
         stream: u8,
     },
+    /// My screen (on connect and when it changes), for mouse sharing.
+    Screen(ScreenInfo),
+    /// Mouse and keyboard (PRD F2), from the device they belong to: the
+    /// cursor arrives at (x, y) on your screen. Moves follow as pointer
+    /// datagrams; the rest as the messages below.
+    InputEnter {
+        x: u32,
+        y: u32,
+    },
+    /// The cursor left your screen: release anything held.
+    InputLeave,
+    InputButton {
+        button: MouseButton,
+        down: bool,
+    },
+    /// In 1/120ths of a notch; positive = up / right.
+    InputWheel {
+        dx: i32,
+        dy: i32,
+    },
+    /// A key by USB HID usage (so keyboard layouts don't matter between PCs),
+    /// with the text it types on the sender's layout on key down (for phones).
+    InputKey {
+        key: u16,
+        down: bool,
+        text: Option<String>,
+    },
+    /// You can't control me now (not allowed, not set up): why.
+    InputRefused {
+        message: String,
+    },
 }
 
 /// Raw PCM: signed 16-bit little-endian, interleaved.
@@ -366,6 +449,31 @@ pub mod datagram {
         let seq = u32::from_le_bytes([d[2], d[3], d[4], d[5]]);
         let body = &d[AUDIO_HEADER..];
         Some((d[1], seq, body.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b))))
+    }
+
+    /// Where the shared cursor is on the controlled device's screen. A lost
+    /// one doesn't matter: the next one says where it is now.
+    pub const POINTER: u8 = 2;
+    /// kind, sequence number, x, y (`u32` LE each)
+    pub const POINTER_LEN: usize = 13;
+
+    pub fn pointer(seq: u32, x: u32, y: u32) -> [u8; POINTER_LEN] {
+        let mut d = [0u8; POINTER_LEN];
+        d[0] = POINTER;
+        d[1..5].copy_from_slice(&seq.to_le_bytes());
+        d[5..9].copy_from_slice(&x.to_le_bytes());
+        d[9..].copy_from_slice(&y.to_le_bytes());
+        d
+    }
+
+    /// `(seq, x, y)` of a pointer datagram.
+    pub fn parse_pointer(d: &[u8]) -> Option<(u32, u32, u32)> {
+        let d: &[u8; POINTER_LEN] = d.try_into().ok()?;
+        if d[0] != POINTER {
+            return None;
+        }
+        let word = |i: usize| u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+        Some((word(1), word(5), word(9)))
     }
 }
 
@@ -428,12 +536,31 @@ mod tests {
             Msg::KeyframeWant,
             Msg::MicStart { stream: 0x81, format: AudioFormat { rate: 48_000, channels: 1 } },
             Msg::MicStop { stream: 0x81 },
+            Msg::Screen(ScreenInfo { width: 3840, height: 1080, scale_pct: 100 }),
+            Msg::InputEnter { x: 0, y: 540 },
+            Msg::InputButton { button: MouseButton::Right, down: true },
+            Msg::InputWheel { dx: 0, dy: -120 },
+            Msg::InputKey { key: 0x04, down: true, text: Some("a".into()) },
+            Msg::InputLeave,
+            Msg::InputRefused { message: "no".into() },
         ];
         for m in msgs {
             let bytes = encode(&m).unwrap();
             let back: Msg = decode(&bytes).unwrap();
             assert_eq!(m, back);
         }
+    }
+
+    #[test]
+    fn pointer_datagrams() {
+        let d = datagram::pointer(7, 1919, 1079);
+        assert_eq!(datagram::parse_pointer(&d), Some((7, 1919, 1079)));
+        assert_eq!(datagram::parse_pointer(&d[..12]), None);
+        assert_eq!(datagram::parse_pointer(&datagram::audio(1, 2, &[0; 4])[..]), None);
+        assert!(datagram::parse_audio(&d).is_none());
+        // The phone app gets input events as JSON.
+        let ev = InputEvent::Key { key: 0x28, down: true, text: Some("\n".into()) };
+        assert_eq!(serde_json::to_string(&ev).unwrap(), r#"{"Key":{"key":40,"down":true,"text":"\n"}}"#);
     }
 
     #[test]

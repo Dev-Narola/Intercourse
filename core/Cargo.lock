@@ -508,6 +508,7 @@ dependencies = [
  "anyhow",
  "postcard",
  "serde",
+ "serde_json",
  "tokio",
 ]
 
