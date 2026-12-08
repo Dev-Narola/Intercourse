@@ -1,11 +1,22 @@
 //! Windows backends for Intercourse. Empty on other platforms.
 
+pub mod art;
+#[cfg(windows)]
+pub mod autostart;
 #[cfg(windows)]
 mod clipboard;
 #[cfg(windows)]
+pub mod dialogs;
+#[cfg(windows)]
 mod dpapi;
+#[cfg(windows)]
+mod icon;
+#[cfg(windows)]
+mod tray;
 
 #[cfg(windows)]
 pub use clipboard::WindowsClipboard;
 #[cfg(windows)]
 pub use dpapi::Dpapi;
+#[cfg(windows)]
+pub use tray::{Tray, TrayAction, TrayDevice, TrayState};

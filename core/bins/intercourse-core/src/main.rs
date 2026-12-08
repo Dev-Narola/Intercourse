@@ -1,16 +1,14 @@
-//! `intercourse-core`: the always-on background process (`run`) plus a small
-//! command line that talks to it over local IPC.
+//! `intercourse-core`: the command line. `run` starts the core in this
+//! console (the tray app, `intercourse.exe`, is the windowless way); every
+//! other command talks to the running core over local IPC.
 
 mod cli;
-mod ipc;
 
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
-use ic_core::config::{default_data_dir, Config};
-use ic_core::identity::KeyProtector;
-use ic_core::{Node, NodeOptions};
+use ic_app::{daemon, ipc};
 
 const USAGE: &str = "\
 Intercourse - connect your own devices.
@@ -177,35 +175,6 @@ fn main() {
     }
 }
 
-fn keys() -> Box<dyn KeyProtector> {
-    #[cfg(windows)]
-    {
-        Box::new(ic_platform_windows::Dpapi)
-    }
-    #[cfg(not(windows))]
-    {
-        Box::new(ic_core::identity::PlainKeys)
-    }
-}
-
-/// Copies on this PC go to paired devices; their copies land here.
-#[cfg(windows)]
-fn start_clipboard(node: &Node) {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    match ic_platform_windows::WindowsClipboard::start(tx) {
-        Ok(cb) => {
-            node.set_clipboard_backend(std::sync::Arc::new(cb));
-            let node = node.clone();
-            tokio::spawn(async move {
-                while let Some(text) = rx.recv().await {
-                    node.local_clipboard_changed(text).await;
-                }
-            });
-        }
-        Err(e) => tracing::warn!("clipboard sync is unavailable: {e:#}"),
-    }
-}
-
 async fn run(opts: Opts, ipc_name: &str) -> Result<()> {
     tracing_subscriber::fmt()
         .with_max_level(if opts.verbose { tracing::Level::DEBUG } else { tracing::Level::INFO })
@@ -213,38 +182,15 @@ async fn run(opts: Opts, ipc_name: &str) -> Result<()> {
         .with_ansi(!cfg!(windows))
         .init();
 
-    let data_dir = opts
-        .data
-        .or_else(|| std::env::var_os("IC_DATA_DIR").map(PathBuf::from))
-        .unwrap_or_else(default_data_dir);
-    std::fs::create_dir_all(&data_dir)?;
-    let mut config = Config::load_or_create(&data_dir)?;
-    if let Some(p) = opts.port {
-        config.port = p;
-    }
-    if let Some(p) = opts.beacon_port {
-        config.beacon_port = p;
-    }
-    if opts.no_discovery {
-        config.discovery = false;
-    }
-    if let Some(name) = opts.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
-        config.name = name.to_string();
-        let mut saved = Config::load_or_create(&data_dir)?;
-        saved.name = config.name.clone();
-        saved.save(&data_dir)?;
-    }
-
-    // Claim the IPC endpoint first: it doubles as the "already running" check.
-    let listener = ipc::Listener::bind(ipc_name)?;
-    let mut node_opts = NodeOptions::new(data_dir, config, keys());
-    if let Some(ip) = opts.bind {
-        node_opts.bind_ip = ip;
-    }
-    let node = Node::start(node_opts).await?;
-    #[cfg(windows)]
-    start_clipboard(&node);
-    tokio::spawn(listener.serve(node.clone()));
+    let settings = daemon::Settings {
+        data: opts.data,
+        port: opts.port,
+        beacon_port: opts.beacon_port,
+        name: opts.name,
+        bind: opts.bind,
+        no_discovery: opts.no_discovery,
+    };
+    let node = daemon::start(settings, ipc_name).await?;
 
     let s = node.status();
     let addrs = if s.addrs.is_empty() { "no network yet".into() } else { s.addrs.join(", ") };

@@ -1,9 +1,26 @@
 [package]
 name = "intercourse-core"
-description = "Intercourse background process and command line"
+description = "Intercourse background process, command line and Windows tray app"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+build = "build.rs"
+
+# Shared by both programs. Not named after the package, so the library and
+# the `intercourse-core` program never collide on output file names.
+[lib]
+name = "ic_app"
+path = "src/lib.rs"
+
+# The command line (and `run` in a console).
+[[bin]]
+name = "intercourse-core"
+path = "src/main.rs"
+
+# The Windows tray app: no console window.
+[[bin]]
+name = "intercourse"
+path = "src/bin/intercourse/main.rs"
 
 [dependencies]
 ic-proto.workspace = true

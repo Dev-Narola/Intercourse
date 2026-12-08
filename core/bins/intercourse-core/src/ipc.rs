@@ -12,7 +12,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, warn};
 
-const NOT_RUNNING: &str = "Intercourse isn't running. Start it with: intercourse-core run";
+const NOT_RUNNING: &str = "Intercourse isn't running. Start intercourse.exe (or: intercourse-core run)";
 
 /// Per-user endpoint name, so two Windows users don't share one core.
 pub fn default_name() -> String {

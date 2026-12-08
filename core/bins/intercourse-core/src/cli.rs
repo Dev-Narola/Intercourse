@@ -6,7 +6,7 @@ use anyhow::{anyhow, bail, Result};
 use ic_core::human_bytes;
 use ic_proto::ipc::{DeviceView, IpcReply, IpcRequest, NodeEvent, StatusInfo};
 
-use crate::ipc::Client;
+use ic_app::ipc::Client;
 
 fn short(id: &str) -> &str {
     &id[..id.len().min(8)]

@@ -1,0 +1,396 @@
+//! The tray app: connects the core's events to the tray icon, notifications
+//! and dialogs, and the menu's choices back to the core.
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use ic_app::{daemon, ipc};
+use ic_core::{human_bytes, Node};
+use ic_platform_windows::{dialogs, Tray, TrayAction, TrayDevice, TrayState};
+use ic_proto::ipc::{DeviceView, FileOfferInfo, NodeEvent, PairPrompt};
+use tokio::sync::broadcast::error::RecvError;
+use tracing::{debug, error, info};
+
+/// How long a file offer waits for an answer (the core gives up at 300 s).
+const FILE_PROMPT_FOR: Duration = Duration::from_secs(290);
+
+pub fn main() {
+    let (settings, ipc_name) = match parse(std::env::args().skip(1).collect()) {
+        Ok(v) => v,
+        Err(e) => {
+            dialogs::notice("Intercourse", "Unknown option", &format!("{e:#}"));
+            std::process::exit(2);
+        }
+    };
+    let data_dir = daemon::data_dir(settings.data.clone());
+    let _ = std::fs::create_dir_all(&data_dir);
+    init_logging(&data_dir);
+
+    let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            dialogs::notice("Intercourse", "Intercourse couldn't start", &e.to_string());
+            std::process::exit(1);
+        }
+    };
+    if let Err(e) = rt.block_on(run(settings, ipc_name)) {
+        error!("stopped: {e:#}");
+        dialogs::notice("Intercourse", "Intercourse couldn't start", &format!("{e:#}"));
+        std::process::exit(1);
+    }
+}
+
+/// The same options as `intercourse-core run`, for testing two copies side by side.
+fn parse(args: Vec<String>) -> Result<(daemon::Settings, String)> {
+    let mut s = daemon::Settings::default();
+    let mut ipc_name = None;
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        let mut value = |flag: &str| it.next().with_context(|| format!("{flag} needs a value"));
+        match a.as_str() {
+            "--data" => s.data = Some(PathBuf::from(value("--data")?)),
+            "--port" => s.port = Some(value("--port")?.parse().context("bad --port")?),
+            "--beacon-port" => {
+                s.beacon_port = Some(value("--beacon-port")?.parse().context("bad --beacon-port")?)
+            }
+            "--name" => s.name = Some(value("--name")?),
+            "--bind" => s.bind = Some(value("--bind")?.parse().context("bad --bind address")?),
+            "--ipc" => ipc_name = Some(value("--ipc")?),
+            "--no-discovery" => s.no_discovery = true,
+            other => bail!("intercourse doesn't understand \"{other}\""),
+        }
+    }
+    Ok((s, ipc_name.unwrap_or_else(ipc::default_name)))
+}
+
+/// No console here, so the log goes to `intercourse.log` in the data folder
+/// (kept under ~1 MB: the previous one is moved aside at start).
+fn init_logging(dir: &Path) {
+    let path = dir.join("intercourse.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1 << 20) {
+        let _ = std::fs::rename(&path, dir.join("intercourse.old.log"));
+    }
+    let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else { return };
+    tracing_subscriber::fmt()
+        .with_writer(Mutex::new(file))
+        .with_ansi(false)
+        .with_target(false)
+        .with_max_level(tracing::Level::INFO)
+        .init();
+    std::panic::set_hook(Box::new(|p| error!("crashed: {p}")));
+}
+
+async fn run(settings: daemon::Settings, ipc_name: String) -> Result<()> {
+    let node = match daemon::start(settings, &ipc_name).await {
+        Ok(n) => n,
+        Err(e) if e.downcast_ref::<daemon::AlreadyRunning>().is_some() => {
+            on_thread(|| {
+                dialogs::notice(
+                    "Intercourse",
+                    "Intercourse is already running",
+                    "Find it in the notification area at the right of the taskbar \
+                     (it may be under the \u{2303} arrow).",
+                )
+            })
+            .await;
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+
+    let (tx, mut actions) = tokio::sync::mpsc::unbounded_channel();
+    let app = App(Arc::new(Inner {
+        tray: Tray::start(TrayState::default(), tx)?,
+        node: node.clone(),
+        transfers: Mutex::default(),
+        prompts: Mutex::default(),
+        declined: Mutex::default(),
+    }));
+    app.refresh();
+    let s = node.status();
+    info!("tray started as \"{}\" ({} paired)", s.device.name, s.paired);
+    if s.paired == 0 {
+        app.tray.notify("Intercourse is running", "Click its icon to add your phone or another PC.", None);
+    }
+
+    let mut events = node.subscribe();
+    loop {
+        tokio::select! {
+            action = actions.recv() => match action {
+                Some(TrayAction::Quit) | None => break,
+                Some(a) => app.on_action(a),
+            },
+            ev = events.recv() => match ev {
+                Ok(ev) => app.on_event(ev),
+                Err(RecvError::Lagged(_)) => app.refresh(),
+                Err(RecvError::Closed) => break,
+            },
+        }
+    }
+    info!("quitting");
+    node.shutdown().await;
+    app.tray.close();
+    Ok(())
+}
+
+/// Runs a blocking dialog on its own thread.
+async fn on_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.await.ok()
+}
+
+/// "Pixel" in curly quotes.
+fn quoted(name: &str) -> String {
+    format!("\u{201C}{name}\u{201D}")
+}
+
+fn files_word(n: u32) -> String {
+    if n == 1 {
+        "a file".into()
+    } else {
+        format!("{n} files")
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Prompt {
+    Pair(u64),
+    Files(u64),
+}
+
+struct Progress {
+    device: String,
+    incoming: bool,
+    done: u64,
+    total: u64,
+}
+
+struct Inner {
+    node: Node,
+    tray: Tray,
+    transfers: Mutex<HashMap<u64, Progress>>,
+    /// Open question dialogs, by window title, so they can close themselves
+    /// when the question no longer stands.
+    prompts: Mutex<HashMap<Prompt, String>>,
+    /// Pairings the user turned down here (no "didn't finish" notice for those).
+    declined: Mutex<HashSet<u64>>,
+}
+
+#[derive(Clone)]
+struct App(Arc<Inner>);
+
+impl Deref for App {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.0
+    }
+}
+
+impl App {
+    fn refresh(&self) {
+        let devices = self.node.devices();
+        let tray_device = |d: &DeviceView| TrayDevice {
+            id: d.info.id.clone(),
+            name: d.info.name.clone(),
+            kind: d.info.platform.display().into(),
+            online: d.online,
+        };
+        self.tray.set_state(TrayState {
+            this_device: self.node.me().name,
+            paired: devices.iter().filter(|d| d.paired).map(tray_device).collect(),
+            nearby: devices.iter().filter(|d| !d.paired).map(tray_device).collect(),
+            clipboard: self.node.clipboard_sync_enabled(),
+            activity: self.activity(),
+        });
+    }
+
+    fn activity(&self) -> Option<String> {
+        let t = self.transfers.lock().unwrap();
+        let mut all = t.values();
+        match (all.next(), all.next()) {
+            (None, _) => None,
+            (Some(p), None) => {
+                let pct = p.done.saturating_mul(100) / p.total.max(1);
+                let verb = if p.incoming { "Receiving from" } else { "Sending to" };
+                Some(format!("{verb} {}: {pct}%", p.device))
+            }
+            _ => Some(format!("{} transfers in progress", t.len())),
+        }
+    }
+
+    fn device_name(&self, id: &str) -> String {
+        self.node
+            .devices()
+            .into_iter()
+            .find(|d| d.info.id == id)
+            .map(|d| d.info.name)
+            .unwrap_or_else(|| id.into())
+    }
+
+    /// Closes the dialog for `key` if it is still open.
+    fn close_prompt(&self, key: Prompt) {
+        let title = self.prompts.lock().unwrap().remove(&key);
+        if let Some(title) = title {
+            std::thread::spawn(move || dialogs::dismiss(&title));
+        }
+    }
+
+    fn on_event(&self, ev: NodeEvent) {
+        match ev {
+            NodeEvent::PairPrompt(p) => self.ask_pair(p),
+            NodeEvent::PairFinished { pair_id, ok, device, message } => {
+                self.close_prompt(Prompt::Pair(pair_id));
+                let declined_here = self.declined.lock().unwrap().remove(&pair_id);
+                if ok {
+                    let name = device.map(|d| d.name).unwrap_or_default();
+                    self.tray.notify(
+                        &format!("Paired with {name}"),
+                        "Copied text and files can now move between your devices.",
+                        None,
+                    );
+                } else if !declined_here {
+                    self.tray.notify("Pairing didn't finish", &message, None);
+                }
+            }
+            NodeEvent::FileOffer(offer) => self.ask_files(offer),
+            NodeEvent::TransferProgress { transfer_id, device, incoming, done_bytes, total_bytes } => {
+                let p = Progress { device, incoming, done: done_bytes, total: total_bytes };
+                self.transfers.lock().unwrap().insert(transfer_id, p);
+            }
+            NodeEvent::TransferFinished { transfer_id, device, incoming, ok, message, saved_to } => {
+                self.transfers.lock().unwrap().remove(&transfer_id);
+                self.close_prompt(Prompt::Files(transfer_id));
+                let (title, open) = match (incoming, ok) {
+                    (true, true) => (format!("Received from {device}"), saved_to.map(PathBuf::from)),
+                    (false, true) => (format!("Sent to {device}"), None),
+                    (true, false) => (format!("Receiving from {device} stopped"), None),
+                    (false, false) => (format!("Couldn't send to {device}"), None),
+                };
+                self.tray.notify(&title, &message, open);
+            }
+            _ => {}
+        }
+        self.refresh();
+    }
+
+    fn ask_pair(&self, p: PairPrompt) {
+        let name = p.device.name.clone();
+        let title = format!("Pair with {name}");
+        let body = if p.incoming {
+            format!("{} wants to pair with this PC. Pair only if it shows this same code.", quoted(&name))
+        } else {
+            format!("Check that {} shows this same code, then choose Pair on both devices.", quoted(&name))
+        };
+        let key = Prompt::Pair(p.pair_id);
+        self.prompts.lock().unwrap().insert(key, title.clone());
+        let app = self.clone();
+        std::thread::spawn(move || {
+            let yes = dialogs::ask(&title, &p.code, &body, "Pair", "Cancel");
+            if app.prompts.lock().unwrap().remove(&key).is_none() {
+                return; // closed because the pairing already ended
+            }
+            if !yes {
+                app.declined.lock().unwrap().insert(p.pair_id);
+            }
+            if let Err(e) = app.node.pair_decision(p.pair_id, yes) {
+                debug!("pair answer not used: {e:#}");
+            }
+        });
+    }
+
+    fn ask_files(&self, offer: FileOfferInfo) {
+        let from = offer.from_name.clone();
+        let title = format!("Files from {from}");
+        let heading = format!("{from} wants to send you {}", files_word(offer.file_count));
+        let mut names = offer.names.join(", ");
+        let shown = offer.names.len() as u32;
+        if offer.file_count > shown {
+            names.push_str(&format!(" and {} more", offer.file_count - shown));
+        }
+        let body = format!("{names}\n{}", human_bytes(offer.total_bytes));
+        let key = Prompt::Files(offer.transfer_id);
+        self.prompts.lock().unwrap().insert(key, title.clone());
+
+        let app = self.clone();
+        let id = offer.transfer_id;
+        std::thread::spawn(move || {
+            let yes = dialogs::ask(&title, &heading, &body, "Accept", "Decline");
+            if app.prompts.lock().unwrap().remove(&key).is_none() {
+                return;
+            }
+            if let Err(e) = app.node.file_decision(id, yes) {
+                debug!("file answer not used: {e:#}");
+            }
+        });
+        // The core stops waiting after a while; don't leave the question up.
+        let app = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(FILE_PROMPT_FOR).await;
+            app.close_prompt(key);
+        });
+    }
+
+    fn on_action(&self, action: TrayAction) {
+        let app = self.clone();
+        match action {
+            TrayAction::MenuOpened => self.node.discover(),
+            TrayAction::Pair(id) => {
+                tokio::spawn(async move {
+                    if let Err(e) = app.node.pair(&id).await {
+                        app.tray.notify("Couldn't pair", &format!("{e:#}"), None);
+                    }
+                });
+            }
+            TrayAction::SendFiles(id) => {
+                tokio::spawn(async move {
+                    let name = app.device_name(&id);
+                    let picked = on_thread(move || dialogs::pick_files(&format!("Send to {name}"))).await;
+                    let paths = picked.unwrap_or_default();
+                    if paths.is_empty() {
+                        return;
+                    }
+                    if let Err(e) = app.node.send_files(&id, paths).await {
+                        app.tray.notify("Couldn't send files", &format!("{e:#}"), None);
+                    }
+                });
+            }
+            TrayAction::Unpair(id) => {
+                tokio::spawn(async move {
+                    let name = app.device_name(&id);
+                    let title = format!("Remove {name}");
+                    let heading = format!("Remove {}?", quoted(&name));
+                    let body = "It won't connect to this PC again until you pair it again.";
+                    let yes =
+                        on_thread(move || dialogs::ask(&title, &heading, body, "Remove", "Cancel")).await;
+                    if yes == Some(true) {
+                        if let Err(e) = app.node.unpair(&id).await {
+                            app.tray.notify("Couldn't remove the device", &format!("{e:#}"), None);
+                        }
+                        app.refresh();
+                    }
+                });
+            }
+            TrayAction::SetClipboard(on) => {
+                if let Err(e) = self.node.set_clipboard_sync(on) {
+                    self.tray.notify("Couldn't change clipboard sharing", &format!("{e:#}"), None);
+                }
+                self.refresh();
+            }
+            TrayAction::OpenDownloads => {
+                let dir = self.node.downloads_dir();
+                std::thread::spawn(move || {
+                    let _ = std::fs::create_dir_all(&dir);
+                    dialogs::open_path(&dir);
+                });
+            }
+            TrayAction::Quit => {}
+        }
+    }
+}
