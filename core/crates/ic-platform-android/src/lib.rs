@@ -43,7 +43,7 @@ use ic_clipboard::ClipboardBackend;
 use ic_core::config::Config;
 use ic_core::identity::PlainKeys;
 use ic_core::input::InputInjector;
-use ic_core::video::{VideoWant, VideoWatch};
+use ic_core::video::{FrameAck, VideoWant, VideoWatch};
 use ic_core::{Node, NodeOptions};
 use ic_proto::ipc::{CameraFeed, IpcReply, IpcRequest, NodeEvent};
 use ic_proto::{DeviceState, InputEvent, ScreenOpts};
@@ -261,13 +261,14 @@ impl Bridge {
     }
 
     /// One output buffer of the encoder recording this phone's screen, as
-    /// for [`Bridge::video_buffer`]. True asks for a keyframe; an error means
-    /// sharing ended and the app should stop recording.
-    pub fn screen_buffer(&self, data: &[u8], pts_us: u64, flags: i32) -> Result<bool> {
+    /// for [`Bridge::video_buffer`]: whether to make a keyframe and whether
+    /// to send fewer bits. An error means sharing ended and the app should
+    /// stop recording.
+    pub fn screen_buffer(&self, data: &[u8], pts_us: u64, flags: i32) -> Result<FrameAck> {
         let mut screen = self.screen.lock().unwrap();
         match screen.push(data, flags) {
             Some((frame, key)) => self.node.screen_frame(&frame, pts_us, key),
-            None => Ok(false),
+            None => Ok(FrameAck::default()),
         }
     }
 
@@ -501,7 +502,7 @@ mod tests {
         assert!(started.starts_with("{\"Error\""), "{started}");
         // Screens: nothing shared yet, nobody to watch.
         assert!(b.screen_buffer(&[0, 0, 0, 1, 0x65], 0, BUFFER_FLAG_KEY_FRAME).is_err(), "not sharing");
-        assert!(!b.screen_buffer(&[0, 0, 0, 1, 0x67], 0, BUFFER_FLAG_CODEC_CONFIG).unwrap());
+        assert_eq!(b.screen_buffer(&[0, 0, 0, 1, 0x67], 0, BUFFER_FLAG_CODEC_CONFIG).unwrap(), FrameAck::default());
         assert!(b.watch_screen("nobody", ScreenOpts::default()).is_err());
         assert!(matches!(b.next_video(42, Duration::ZERO), Some(CameraFeed::Stopped { .. })));
         assert!(b.video_options(42, ScreenOpts::default()).is_err());

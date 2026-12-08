@@ -13,7 +13,9 @@
 //! stays small.
 //!
 //! If a viewer or the network falls behind, frames are dropped up to the next
-//! keyframe, and a keyframe is asked for, so the delay never builds up.
+//! keyframe, and a keyframe is asked for, so the delay never builds up. The
+//! screen sharer also learns when the network dropped frames
+//! ([`FrameAck::congested`]) and sends fewer bits (PRD F7.6).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,6 +43,15 @@ const KEYFRAME_ASK_EVERY: Duration = Duration::from_millis(500);
 const VIDEO_UNWANTED: u32 = 0x56;
 
 static NEXT_VIEWER: AtomicU64 = AtomicU64::new(1);
+
+/// What the sender learns from handing over a frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameAck {
+    /// Make a keyframe soon: a viewer joined or lost frames.
+    pub keyframe: bool,
+    /// The network didn't keep up and frames were dropped: send fewer bits.
+    pub congested: bool,
+}
 
 /// What a viewer asks a device for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,6 +204,20 @@ struct Source {
     /// A frame was dropped: drop the rest up to the next keyframe.
     skipping: bool,
     _mic: Option<MicSend>,
+}
+
+impl Source {
+    /// Queues a frame for the network, unless it can't be decoded anyway
+    /// (an earlier one was dropped and this isn't a keyframe). The frame is
+    /// only copied when it's sent.
+    fn queue(&mut self, key: bool, frame: impl FnOnce() -> OutFrame) -> FrameAck {
+        if self.skipping && !key {
+            return FrameAck { keyframe: true, congested: true };
+        }
+        self.skipping = self.frames.try_send(frame()).is_err();
+        let keyframe = self.skipping || std::mem::take(&mut self.want_key);
+        FrameAck { keyframe, congested: self.skipping }
+    }
 }
 
 struct OutFrame {
@@ -544,12 +569,12 @@ impl Node {
     /// SPS/PPS). `rotation`: degrees clockwise to show it upright. Returns
     /// true when the encoder should make a keyframe soon.
     pub fn video_frame(&self, data: &[u8], pts_us: u64, key: bool, rotation: u16) -> bool {
-        self.queue_frame(VideoKind::Camera, data, pts_us, key, rotation).unwrap_or(false)
+        self.queue_frame(VideoKind::Camera, data, pts_us, key, rotation).is_some_and(|a| a.keyframe)
     }
 
     /// One encoded screen frame (as for [`Node::video_frame`]). An error
     /// means sharing ended: the sharer should stop.
-    pub fn screen_frame(&self, data: &[u8], pts_us: u64, key: bool) -> Result<bool> {
+    pub fn screen_frame(&self, data: &[u8], pts_us: u64, key: bool) -> Result<FrameAck> {
         self.queue_frame(VideoKind::Screen, data, pts_us, key, 0).context("Sharing ended.")
     }
 
@@ -561,17 +586,10 @@ impl Node {
         pts_us: u64,
         key: bool,
         rotation: u16,
-    ) -> Option<bool> {
+    ) -> Option<FrameAck> {
         self.with_side(kind, |side| {
             let s = side.source.as_mut()?;
-            if s.skipping && !key {
-                return Some(true);
-            }
-            match s.frames.try_send(OutFrame { pts_us, key, rotation, data: data.to_vec() }) {
-                Ok(()) => s.skipping = false,
-                Err(_) => s.skipping = true,
-            }
-            Some(s.skipping || std::mem::take(&mut s.want_key))
+            Some(s.queue(key, || OutFrame { pts_us, key, rotation, data: data.to_vec() }))
         })
     }
 
@@ -721,5 +739,39 @@ impl Node {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(key: bool) -> OutFrame {
+        OutFrame { pts_us: 0, key, rotation: 0, data: vec![1] }
+    }
+
+    /// A network that can't keep up: the sender hears it, and frames that
+    /// can't be decoded any more aren't sent.
+    #[test]
+    fn a_full_queue_means_congestion() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut s =
+            Source { peer: "pc".into(), generation: 1, frames: tx, want_key: false, skipping: false, _mic: None };
+        let fine = FrameAck::default();
+        assert_eq!(s.queue(true, || frame(true)), fine);
+        assert_eq!(s.queue(false, || frame(false)), fine);
+        // The queue is full: this frame is dropped, so the next ones can't be decoded.
+        let dropped = FrameAck { keyframe: true, congested: true };
+        assert_eq!(s.queue(false, || frame(false)), dropped);
+        rx.try_recv().unwrap();
+        rx.try_recv().unwrap();
+        assert_eq!(s.queue(false, || panic!("not copied: it would be dropped")), dropped);
+        // A keyframe gets through and things are back to normal.
+        assert_eq!(s.queue(true, || frame(true)), fine);
+        assert!(rx.try_recv().unwrap().key);
+        // A viewer asked for a keyframe: told once.
+        s.want_key = true;
+        assert_eq!(s.queue(false, || frame(false)), FrameAck { keyframe: true, congested: false });
+        assert_eq!(s.queue(false, || frame(false)), fine);
     }
 }

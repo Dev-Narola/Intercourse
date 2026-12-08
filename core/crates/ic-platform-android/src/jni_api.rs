@@ -254,8 +254,8 @@ pub extern "system" fn Java_app_intercourse_Native_stop<'l>(_env: JNIEnv<'l>, _c
 }
 
 /// One output buffer of the encoder recording this phone's screen (direct,
-/// as `MediaCodec` gives it). 1: make a keyframe now; 0: fine; -1: sharing
-/// ended, stop recording.
+/// as `MediaCodec` gives it). -1: sharing ended, stop recording. Else bits:
+/// 1 = make a keyframe now, 2 = the network dropped frames (send fewer bits).
 #[no_mangle]
 pub extern "system" fn Java_app_intercourse_Native_screenFrame<'l>(
     env: JNIEnv<'l>,
@@ -271,8 +271,7 @@ pub extern "system" fn Java_app_intercourse_Native_screenFrame<'l>(
         with_direct(&env, &buffer, offset, size, |data| b.screen_buffer(data, pts_us.max(0) as u64, flags))
     });
     match result {
-        Ok(true) => 1,
-        Ok(false) => 0,
+        Ok(ack) => jint::from(ack.keyframe) | (jint::from(ack.congested) << 1),
         Err(_) => -1,
     }
 }

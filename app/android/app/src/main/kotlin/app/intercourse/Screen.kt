@@ -4,8 +4,10 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.hardware.display.DisplayManager
@@ -41,8 +43,8 @@ import kotlin.math.min
  * up: right away when the app is open, else from a notification. Then
  * [ScreenService] records the screen into a hardware H.264 encoder and hands
  * each encoded buffer to the core (Native.screenFrame), which sends it to the
- * PC. Sharing ends when the user taps Stop, the PC closes its viewer, or
- * Android ends the recording.
+ * PC. Sharing ends when the user taps Stop, the phone locks, the PC closes
+ * its viewer, or Android ends the recording.
  */
 
 /** What the PC asked for (the core's `ScreenOpts`): at most this many lines, this often. */
@@ -180,6 +182,14 @@ class ScreenService : Service() {
     private var generation = 0
     private var wide = false
 
+    /** Sharing stops when the phone locks (PRD F7.2): the screen going off is the sign. */
+    private val screenOff = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context, intent: Intent) {
+            if (device != null) finish("Sharing stopped: the phone was locked.")
+        }
+    }
+    private var listening = false
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -233,6 +243,11 @@ class ScreenService : Service() {
             main,
         )
         Notes.cancel(this, Notes.screenAskId(dev))
+        if (!listening) {
+            val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(screenOff, filter, Context.RECEIVER_NOT_EXPORTED) else registerReceiver(screenOff, filter)
+            listening = true
+        }
         restart()
         return START_NOT_STICKY
     }
@@ -315,6 +330,10 @@ class ScreenService : Service() {
 
     private fun leave() {
         if (current === this) current = null
+        if (listening) {
+            unregisterReceiver(screenOff)
+            listening = false
+        }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -365,6 +384,7 @@ class ScreenEncoder(
     private var codec: MediaCodec? = null
     private var input: Surface? = null
     private var lastKeyAsk = 0L
+    private var rate: Adaptive? = null
 
     fun start() {
         handler.post {
@@ -396,6 +416,7 @@ class ScreenEncoder(
         val (c, size) = makeEncoder() ?: return end("The phone can't encode its screen.")
         val (w, h) = size
         codec = c
+        rate = Adaptive(bitrate(w, h))
         val surface = c.createInputSurface()
         input = surface
         c.start()
@@ -430,11 +451,13 @@ class ScreenEncoder(
 
     private fun align(v: Double) = max(16, v.toInt() / 16 * 16)
 
+    /** Sharp text needs more bits than a camera picture. */
+    private fun bitrate(w: Int, h: Int) = (w.toLong() * h * opts.fps / 8).toInt().coerceIn(1_000_000, 10_000_000)
+
     private fun format(w: Int, h: Int, baseline: Boolean) =
         MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            // Sharp text needs more bits than a camera picture.
-            setInteger(MediaFormat.KEY_BIT_RATE, (w.toLong() * h * opts.fps / 8).toInt().coerceIn(1_000_000, 10_000_000))
+            setInteger(MediaFormat.KEY_BIT_RATE, bitrate(w, h))
             setInteger(MediaFormat.KEY_FRAME_RATE, opts.fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 5)
             // A still screen draws nothing: repeat the last picture now and
@@ -486,10 +509,13 @@ class ScreenEncoder(
                     0
                 }
                 c.releaseOutputBuffer(index, false)
-                when (r) {
-                    1 -> askKeyframe(c)
-                    -1 -> end(null) // the PC closed it, or went away
+                if (r < 0) return end(null) // the PC closed it, or went away
+                // Frames were dropped on the way: send fewer bits; more again once it keeps up.
+                rate?.after(congested = (r and 2) != 0)?.let { bps ->
+                    Log.i(CoreHub.TAG, "screen bitrate now ${bps / 1000} kbps")
+                    c.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bps) })
                 }
+                if ((r and 1) != 0) askKeyframe(c)
             } catch (e: IllegalStateException) {
                 // released meanwhile
             }
@@ -621,5 +647,35 @@ class ScreenAskActivity : Activity() {
         if (isFinishing && !answered && device.isNotEmpty()) Screens.stopped(this, device, Screens.DECLINED)
         if (showing?.get() === this) showing = null
         super.onDestroy()
+    }
+}
+
+/**
+ * A bitrate that backs off quickly when the network drops frames and creeps
+ * back up while it keeps up (PRD F7.6): a busy 2.4 GHz hotspot gets fewer
+ * bits, a quiet 5 GHz Wi-Fi the full rate. The same rule as the PC sharer's.
+ */
+class Adaptive(private val full: Int, private val now: () -> Long = { SystemClock.elapsedRealtime() }) {
+    var bitrate = full
+        private set
+    private var lastCut = Long.MIN_VALUE / 2
+    private var calmSince = now()
+
+    /** After a frame was handed over: the bitrate to switch to, or null to keep it. */
+    fun after(congested: Boolean): Int? {
+        val t = now()
+        if (congested) {
+            calmSince = t
+            if (t - lastCut < 1000 || bitrate <= full / 4) return null
+            lastCut = t
+            bitrate = max(full / 4, bitrate * 7 / 10)
+            return bitrate
+        }
+        if (bitrate < full && t - calmSince >= 8000) {
+            calmSince = t
+            bitrate = min(full, bitrate * 5 / 4)
+            return bitrate
+        }
+        return null
     }
 }

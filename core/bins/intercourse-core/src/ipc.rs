@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use anyhow::{bail, Result};
+pub use ic_core::video::FrameAck;
 use ic_core::video::VideoWant;
 use ic_core::Node;
 use ic_proto::framing::{read_frame, read_raw, write_frame};
@@ -316,9 +317,11 @@ impl Client {
 
     /// (Screen sharer) One encoded frame. True: make a keyframe now. An
     /// error means sharing ended.
-    pub async fn screen_frame(&mut self, pts_us: u64, key: bool, data: Vec<u8>) -> Result<bool> {
+    /// Hands one encoded frame of this PC's screen to the core. An error
+    /// means sharing ended.
+    pub async fn screen_frame(&mut self, pts_us: u64, key: bool, data: Vec<u8>) -> Result<FrameAck> {
         match self.call(&IpcRequest::ScreenFrame { pts_us, key, data }).await? {
-            IpcReply::KeyframeWanted(k) => Ok(k),
+            IpcReply::FrameTaken { keyframe, congested } => Ok(FrameAck { keyframe, congested }),
             other => bail!("unexpected reply: {other:?}"),
         }
     }

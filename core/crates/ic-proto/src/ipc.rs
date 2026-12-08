@@ -300,7 +300,7 @@ pub enum IpcRequest {
         height: u16,
     },
     /// (Screen sharer) One encoded frame (Annex-B; keyframes carry SPS and
-    /// PPS). The reply is `KeyframeWanted`, or an error once sharing ended.
+    /// PPS). The reply is `FrameTaken`, or an error once sharing ended.
     ScreenFrame {
         pts_us: u64,
         key: bool,
@@ -330,8 +330,9 @@ pub enum IpcReply {
     Sound(SoundInfo),
     Camera(CameraFeed),
     Control(ControlInfo),
-    /// After `ScreenFrame`: whether the encoder should make a keyframe now.
-    KeyframeWanted(bool),
+    /// After `ScreenFrame`: whether the encoder should make a keyframe now,
+    /// and whether the network dropped frames (send fewer bits).
+    FrameTaken { keyframe: bool, congested: bool },
 }
 
 #[cfg(test)]

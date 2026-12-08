@@ -44,7 +44,8 @@ object Native {
 
     /**
      * One output buffer of the encoder recording this phone's screen, as for [videoFrame].
-     * 1: make a keyframe now; 0: fine; -1: sharing ended, stop recording.
+     * -1: sharing ended, stop recording. Else bits: 1 = make a keyframe now,
+     * 2 = the network dropped frames (send fewer bits).
      */
     @JvmStatic external fun screenFrame(buffer: ByteBuffer, offset: Int, size: Int, ptsUs: Long, flags: Int): Int
 

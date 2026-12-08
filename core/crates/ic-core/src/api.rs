@@ -91,7 +91,8 @@ impl Node {
                     IpcReply::Ok
                 }
                 IpcRequest::ScreenFrame { pts_us, key, data } => {
-                    IpcReply::KeyframeWanted(self.screen_frame(&data, pts_us, key)?)
+                    let ack = self.screen_frame(&data, pts_us, key)?;
+                    IpcReply::FrameTaken { keyframe: ack.keyframe, congested: ack.congested }
                 }
                 IpcRequest::ScreenStopped { device, message } => {
                     self.screen_stopped(&device, message).await;

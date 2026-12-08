@@ -82,6 +82,7 @@ It runs quietly in the background, uses very little memory, needs no root and no
   - **F** switches between fit-to-window and actual size, **F11** full screen, **Esc** leaves full screen or closes.
   - Watching a PC: **0** is its main monitor, **1–9** its monitors from the left; **Q** switches between 1080 and 720 lines (720 for slow Wi-Fi).
 - **On the phone:** open a PC → **View Screen**. Pinch to zoom, drag to look around, double-tap to zoom in or out, tap for **Done** and **HD/SD**.
+- Quality follows the network by itself: on a busy hotspot the picture gets fewer bits, and a PC drops to 720 lines if that isn't enough.
 - The shared device asks first. A PC asks **"Share this PC's screen with …?"**; a phone also shows Android's own **"Start recording or casting?"** every time.
 - While shared: the PC's tray shows **Stop Sharing Screen with …** at the top; the phone shows a notification with **Stop**. A phone stops sharing when it locks.
 
@@ -108,7 +109,7 @@ It runs quietly in the background, uses very little memory, needs no root and no
 | Cursor won't move onto the phone | Phone locked? Accessibility switched off? Check the app's checklist |
 | Phone copy didn't reach the PC | Tap **Send Clipboard** in the notification |
 | Sound stutters | Use 5 GHz Wi-Fi/hotspot; move devices closer |
-| Screen share is choppy | Press **Q** in the window (720 lines), or **SD** on the phone |
+| Screen share is choppy | It adapts within a few seconds; to go lower at once press **Q** in the window (720 lines), or **SD** on the phone |
 | Something is sharing and you want it off | PC: tray → **Stop Sharing…**; phone: the notification → **Stop** |
 
 ## Privacy in one line
