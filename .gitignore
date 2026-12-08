@@ -1,0 +1,33 @@
+# Rust
+/core/target/
+**/*.rs.bk
+
+# Flutter / Dart
+/app/.dart_tool/
+/app/build/
+/app/.flutter-plugins
+/app/.flutter-plugins-dependencies
+/app/.packages
+/app/pubspec.lock.bak
+
+# Android
+/app/android/.gradle/
+/app/android/local.properties
+/app/android/app/src/main/jniLibs/
+*.keystore
+*.jks
+key.properties
+
+# Local runtime data used in tests / dev runs
+/.devdata/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.iml
+
+# Secrets
+.env
+*.pem
