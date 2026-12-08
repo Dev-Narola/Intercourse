@@ -117,6 +117,7 @@ class CoreService : Service() {
             "FileOffer" -> if (!MainActivity.visible && v != null) Notes.fileOffer(this, v)
             "TransferFinished" -> v?.let { transferFinished(it) }
             "DeviceOnline", "DeviceOffline", "Unpaired" -> refreshStatus()
+            "CameraWanted" -> v?.let { Cameras.wanted(this, it) }
             "Sound" -> v?.optJSONArray("playing_from")?.let { arr ->
                 val now = (0 until arr.length()).map { arr.getString(it) }
                 if (now != playingFrom) {

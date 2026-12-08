@@ -19,7 +19,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use ic_files::{part_path, receive_file, sanitize_rel_path, send_file, unique_path, Outgoing, MAX_FILES};
 use ic_proto::framing::read_frame;
 use ic_proto::ipc::{FileOfferInfo, NodeEvent};
-use ic_proto::{Access, FileOffer, FileStreamHeader, Msg};
+use ic_proto::{Access, FileOffer, FileStreamHeader, Msg, StreamHeader};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
@@ -359,23 +359,24 @@ impl Node {
         Ok(())
     }
 
-    /// Accepts the file streams a paired device opens on its session.
+    /// Accepts the streams a paired device opens on its session: files and camera video.
     pub(crate) async fn uni_loop(self, peer: String, conn: quinn::Connection) {
-        while let Ok(recv) = conn.accept_uni().await {
+        while let Ok(mut recv) = conn.accept_uni().await {
             let node = self.clone();
             let peer = peer.clone();
-            tokio::spawn(async move { node.on_file_stream(peer, recv).await });
+            tokio::spawn(async move {
+                match timeout(Duration::from_secs(10), read_frame(&mut recv)).await {
+                    Ok(Ok(StreamHeader::File(h))) => node.on_file_stream(peer, recv, h).await,
+                    Ok(Ok(StreamHeader::Video(h))) => node.on_video_stream(peer, recv, h).await,
+                    _ => {
+                        let _ = recv.stop(STREAM_REFUSED);
+                    }
+                }
+            });
         }
     }
 
-    async fn on_file_stream(&self, peer: String, mut recv: quinn::RecvStream) {
-        let header: FileStreamHeader = match timeout(Duration::from_secs(10), read_frame(&mut recv)).await {
-            Ok(Ok(h)) => h,
-            _ => {
-                let _ = recv.stop(STREAM_REFUSED);
-                return;
-            }
-        };
+    async fn on_file_stream(&self, peer: String, mut recv: quinn::RecvStream, header: FileStreamHeader) {
         let tid = header.transfer_id;
         let slot = {
             let mut t = self.inner.transfers.lock().unwrap();

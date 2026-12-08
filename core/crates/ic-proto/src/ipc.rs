@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{DeviceInfo, DeviceState, Permissions};
+use crate::{CameraOpts, DeviceInfo, DeviceState, Permissions};
 
 /// A device as the UI sees it: paired or just discovered, online or not.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -71,6 +71,28 @@ pub struct SoundInfo {
     pub playing_from: Vec<String>,
 }
 
+/// What a camera viewer receives after `IpcRequest::WatchCamera`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub enum CameraFeed {
+    /// Asked the device; it may be waiting for its user to allow it.
+    Waiting,
+    /// Video follows (H.264, Annex-B).
+    Started {
+        width: u16,
+        height: u16,
+    },
+    Frame {
+        pts_us: u64,
+        key: bool,
+        /// Turn the picture this far clockwise (0, 90, 180, 270) to show it upright.
+        rotation: u16,
+        data: Vec<u8>,
+    },
+    Stopped {
+        message: String,
+    },
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum NodeEvent {
     DeviceFound(DeviceView),
@@ -122,6 +144,21 @@ pub enum NodeEvent {
         saved_to: Option<String>,
     },
     Sound(SoundInfo),
+    /// A device wants this device's camera (`opts`), or no longer (`None`).
+    /// For the app that owns the camera; `ask`: confirm with the user first.
+    CameraWanted {
+        device: String,
+        name: String,
+        opts: Option<CameraOpts>,
+        ask: bool,
+    },
+    /// A camera stream started or stopped. `sending`: this device's camera
+    /// goes to `device`; otherwise `device`'s camera comes here.
+    Camera {
+        device: String,
+        live: bool,
+        sending: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -177,6 +214,30 @@ pub enum IpcRequest {
     SetSoundFollow {
         on: bool,
     },
+    /// Turn this connection into a `IpcReply::Camera` feed of a device's
+    /// camera. The client may send `CameraOptions` later; closing stops it.
+    WatchCamera {
+        device: String,
+        opts: CameraOpts,
+    },
+    /// New options for the camera being watched on this connection.
+    CameraOptions {
+        opts: CameraOpts,
+    },
+    /// (Phone app) This device's camera is running for `device`; video
+    /// frames follow through the app's own channel.
+    CameraStarted {
+        device: String,
+        width: u16,
+        height: u16,
+        mic: bool,
+    },
+    /// (Phone app) The camera stopped (`message`: why, if not asked to).
+    /// Also the answer when the user declines (the camera never started).
+    CameraStopped {
+        device: String,
+        message: Option<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -189,6 +250,7 @@ pub enum IpcReply {
     Event(NodeEvent),
     TransferStarted { transfer_id: u64 },
     Sound(SoundInfo),
+    Camera(CameraFeed),
 }
 
 #[cfg(test)]
@@ -221,6 +283,18 @@ mod tests {
                 perms: Some(Permissions::default()),
                 state: None,
             }]),
+            IpcReply::Camera(CameraFeed::Frame {
+                pts_us: 5,
+                key: true,
+                rotation: 90,
+                data: vec![0, 0, 0, 1, 0x65],
+            }),
+            IpcReply::Event(NodeEvent::CameraWanted {
+                device: "ab".into(),
+                name: "Desktop".into(),
+                opts: Some(CameraOpts::default()),
+                ask: true,
+            }),
         ];
         for r in replies {
             assert_eq!(decode::<IpcReply>(&encode(&r).unwrap()).unwrap(), r);

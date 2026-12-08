@@ -17,12 +17,15 @@ object Notes {
     private const val CH_STATUS = "status"
     private const val CH_ASK = "requests"
     private const val CH_FILES = "files"
+    private const val CH_CAMERA = "camera"
     const val ID_STATUS = 1
+    const val ID_CAMERA = 2
     private const val ACCENT = 0xFF007AFF.toInt()
 
     fun pairId(pairId: Long) = 100_000 + (pairId % 100_000).toInt()
     fun offerId(transferId: Long) = 200_000 + (transferId % 100_000).toInt()
     fun doneId(transferId: Long) = 300_000 + (transferId % 100_000).toInt()
+    fun cameraAskId(device: String) = 400_000 + (device.hashCode() and 0x7fff) * 2
 
     private fun nm(ctx: Context) = ctx.getSystemService(NotificationManager::class.java)
 
@@ -38,6 +41,10 @@ object Notes {
                 },
                 NotificationChannel(CH_FILES, "Received files", NotificationManager.IMPORTANCE_DEFAULT).apply {
                     description = "Files that arrived from your other devices."
+                },
+                NotificationChannel(CH_CAMERA, "Camera in use", NotificationManager.IMPORTANCE_LOW).apply {
+                    description = "Shows while a PC uses this phone's camera and mic, with a Stop button."
+                    setShowBadge(false)
                 },
             ),
         )
@@ -105,6 +112,42 @@ object Notes {
             .addAction(action(ctx, "Accept", ActionReceiver.files(ctx, id, true)))
             .build()
         nm(ctx).notify(offerId(id), n)
+    }
+
+    /**
+     * "Desktop wants to use your camera": Allow / Don't Allow. Also when the user
+     * allowed it before but Android needs a tap to start a camera from the background.
+     */
+    fun cameraAsk(ctx: Context, device: String, name: String, opts: CamOpts, ask: Boolean) {
+        val id = cameraAskId(device)
+        val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        val open = PendingIntent.getActivity(ctx, id, CameraActivity.intent(ctx, device, name, opts, ask, accepted = false), flags)
+        val allow = PendingIntent.getActivity(ctx, id + 1, CameraActivity.intent(ctx, device, name, opts, ask, accepted = true), flags)
+        val what = if (opts.mic) "camera and mic" else "camera"
+        val n = base(ctx, CH_ASK)
+            .setContentTitle(if (ask) "$name wants to use your $what" else "Start your $what for $name?")
+            .setContentText(if (ask) "It shows on $name until you stop it." else "Android needs a tap to turn the camera on.")
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .setCategory(Notification.CATEGORY_STATUS)
+            .setTimeoutAfter(120_000)
+            .addAction(action(ctx, if (ask) "Don't Allow" else "Not Now", ActionReceiver.cameraNo(ctx, device)))
+            .addAction(action(ctx, if (ask) "Allow" else "Start", allow))
+            .build()
+        nm(ctx).notify(id, n)
+    }
+
+    /** Ongoing while a PC sees the camera, with Stop. */
+    fun cameraOn(ctx: Context, name: String, mic: Boolean): Notification {
+        val b = base(ctx, CH_CAMERA)
+            .setContentTitle("${if (mic) "Camera & mic" else "Camera"} in use by $name")
+            .setContentText(if (mic) "$name sees and hears this phone." else "$name sees this phone's camera.")
+            .setOngoing(true)
+            .setUsesChronometer(true)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .addAction(action(ctx, "Stop", CameraService.stopIntent(ctx)))
+        if (Build.VERSION.SDK_INT >= 31) b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+        return b.build()
     }
 
     /** "Received from Desktop": tapping opens the file (or the downloads list for several). */

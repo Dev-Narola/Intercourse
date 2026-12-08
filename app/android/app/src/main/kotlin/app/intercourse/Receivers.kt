@@ -6,14 +6,23 @@ import android.content.Context
 import android.content.Intent
 import org.json.JSONObject
 
-/** "Pair" / "Accept" buttons on notifications. */
+/** "Pair" / "Accept" / "Don't Allow" buttons on notifications. */
 class ActionReceiver : BroadcastReceiver() {
     companion object {
         private const val PAIR = "app.intercourse.PAIR"
         private const val FILES = "app.intercourse.FILES"
+        private const val CAMERA_NO = "app.intercourse.CAMERA_NO"
 
         fun pair(ctx: Context, pairId: Long, accept: Boolean) = pending(ctx, PAIR, pairId, accept)
         fun files(ctx: Context, transferId: Long, accept: Boolean) = pending(ctx, FILES, transferId, accept)
+
+        fun cameraNo(ctx: Context, device: String): PendingIntent {
+            val i = Intent(ctx, ActionReceiver::class.java).setAction(CAMERA_NO).putExtra("device", device)
+            return PendingIntent.getBroadcast(
+                ctx, Notes.cameraAskId(device), i,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+        }
 
         private fun pending(ctx: Context, action: String, id: Long, accept: Boolean): PendingIntent {
             val i = Intent(ctx, ActionReceiver::class.java).setAction(action)
@@ -24,6 +33,12 @@ class ActionReceiver : BroadcastReceiver() {
     }
 
     override fun onReceive(ctx: Context, intent: Intent) {
+        if (intent.action == CAMERA_NO) {
+            val device = intent.getStringExtra("device") ?: return
+            Notes.cancel(ctx, Notes.cameraAskId(device))
+            Cameras.stopped(ctx, device, Cameras.DECLINED)
+            return
+        }
         val id = intent.getLongExtra("id", -1)
         val accept = intent.getBooleanExtra("accept", false)
         if (id < 0) return

@@ -186,6 +186,94 @@ pub struct FileStreamHeader {
     pub size: u64,
 }
 
+/// First frame of every unidirectional stream: what the stream carries.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub enum StreamHeader {
+    File(FileStreamHeader),
+    /// Camera video; then frames as described in [`video`].
+    Video(VideoHeader),
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoCodec {
+    /// Annex-B access units; every keyframe carries its SPS and PPS.
+    H264,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct VideoHeader {
+    pub codec: VideoCodec,
+    pub width: u16,
+    pub height: u16,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Facing {
+    #[default]
+    Back,
+    Front,
+}
+
+/// What a PC asks of a phone camera (PRD F6.6).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CameraOpts {
+    pub facing: Facing,
+    /// 480, 720 or 1080 (the shorter side).
+    pub height: u16,
+    pub fps: u8,
+    /// Also send the microphone.
+    pub mic: bool,
+}
+
+impl Default for CameraOpts {
+    fn default() -> Self {
+        Self { facing: Facing::Back, height: 720, fps: 30, mic: true }
+    }
+}
+
+/// Video frames on a video stream: a 13-byte header (data length `u32` LE,
+/// flags `u8`, presentation time in microseconds `u64` LE), then the data.
+///
+/// Flags: bit 0 keyframe; bits 1–2 how far to turn the picture clockwise to
+/// show it upright, in quarter turns (a phone's camera sensor is usually
+/// mounted sideways, and the phone may turn while streaming).
+pub mod video {
+    pub const FRAME_HEADER: usize = 13;
+    pub const FLAG_KEY: u8 = 1;
+    /// Largest frame accepted.
+    pub const MAX_FRAME: usize = 4 * 1024 * 1024;
+
+    /// What the header says about a frame.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct FrameInfo {
+        pub len: usize,
+        pub key: bool,
+        /// 0, 90, 180 or 270 degrees clockwise.
+        pub rotation: u16,
+        pub pts_us: u64,
+    }
+
+    pub fn frame_header(len: usize, key: bool, rotation: u16, pts_us: u64) -> [u8; FRAME_HEADER] {
+        let mut h = [0u8; FRAME_HEADER];
+        h[..4].copy_from_slice(&(len as u32).to_le_bytes());
+        let turns = ((rotation / 90) % 4) as u8;
+        h[4] = u8::from(key) | (turns << 1);
+        h[5..].copy_from_slice(&pts_us.to_le_bytes());
+        h
+    }
+
+    pub fn parse_frame_header(h: &[u8; FRAME_HEADER]) -> FrameInfo {
+        let mut pts = [0u8; 8];
+        pts.copy_from_slice(&h[5..]);
+        FrameInfo {
+            len: u32::from_le_bytes([h[0], h[1], h[2], h[3]]) as usize,
+            key: h[4] & FLAG_KEY != 0,
+            rotation: ((h[4] >> 1) & 3) as u16 * 90,
+            pts_us: u64::from_le_bytes(pts),
+        }
+    }
+}
+
 /// Messages on the control stream of a session between paired devices.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum Msg {
@@ -220,6 +308,26 @@ pub enum Msg {
     AudioWant {
         on: bool,
     },
+    /// Please send me your camera (and mic), or stop. Sent again to change options.
+    CameraWant {
+        on: bool,
+        opts: CameraOpts,
+    },
+    /// The camera started (a video stream follows) or stopped / was refused.
+    CameraState {
+        live: bool,
+        message: Option<String>,
+    },
+    /// The viewer lost frames: please send a keyframe soon.
+    KeyframeWant,
+    /// I'm sending you my microphone, as audio datagrams tagged `stream`.
+    MicStart {
+        stream: u8,
+        format: AudioFormat,
+    },
+    MicStop {
+        stream: u8,
+    },
 }
 
 /// Raw PCM: signed 16-bit little-endian, interleaved.
@@ -234,6 +342,9 @@ pub mod datagram {
     pub const AUDIO: u8 = 1;
     /// kind, stream, sequence number (u32 LE)
     pub const AUDIO_HEADER: usize = 6;
+    /// Audio streams with this bit set are a microphone (`Msg::MicStart`),
+    /// the others are what a device plays (`Msg::AudioStart`).
+    pub const MIC_STREAM: u8 = 0x80;
 
     /// An audio datagram: header, then the samples as i16 LE.
     pub fn audio(stream: u8, seq: u32, samples: &[i16]) -> Vec<u8> {
@@ -312,12 +423,32 @@ mod tests {
             Msg::AudioStart { stream: 3, format: AudioFormat { rate: 48_000, channels: 2 } },
             Msg::AudioStop { stream: 3 },
             Msg::AudioWant { on: true },
+            Msg::CameraWant { on: true, opts: CameraOpts { facing: Facing::Front, ..Default::default() } },
+            Msg::CameraState { live: false, message: Some("busy".into()) },
+            Msg::KeyframeWant,
+            Msg::MicStart { stream: 0x81, format: AudioFormat { rate: 48_000, channels: 1 } },
+            Msg::MicStop { stream: 0x81 },
         ];
         for m in msgs {
             let bytes = encode(&m).unwrap();
             let back: Msg = decode(&bytes).unwrap();
             assert_eq!(m, back);
         }
+    }
+
+    #[test]
+    fn stream_headers_and_video_frames() {
+        for h in [
+            StreamHeader::File(FileStreamHeader { transfer_id: 1, index: 2, size: 3 }),
+            StreamHeader::Video(VideoHeader { codec: VideoCodec::H264, width: 1280, height: 720 }),
+        ] {
+            assert_eq!(decode::<StreamHeader>(&encode(&h).unwrap()).unwrap(), h);
+        }
+        let h = video::frame_header(70_000, true, 270, 1_234_567);
+        let f = video::parse_frame_header(&h);
+        assert_eq!(f, video::FrameInfo { len: 70_000, key: true, rotation: 270, pts_us: 1_234_567 });
+        let f = video::parse_frame_header(&video::frame_header(5, false, 90, 0));
+        assert_eq!((f.len, f.key, f.rotation, f.pts_us), (5, false, 90, 0));
     }
 
     #[test]

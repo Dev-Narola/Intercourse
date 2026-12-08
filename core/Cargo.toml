@@ -10,6 +10,7 @@ members = [
     "crates/ic-platform-android",
     "crates/ic-audio",
     "bins/intercourse-core",
+    "bins/intercourse-viewer",
 ]
 
 [workspace.package]
@@ -54,6 +55,10 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# The H.264 codec is far too slow unoptimized, even for trying things out.
+[profile.dev.package.openh264-sys2]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

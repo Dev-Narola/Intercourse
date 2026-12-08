@@ -7,7 +7,8 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use ic_core::Node;
 use ic_proto::framing::{read_frame, read_raw, write_frame};
-use ic_proto::ipc::{IpcReply, IpcRequest, NodeEvent};
+use ic_proto::ipc::{CameraFeed, IpcReply, IpcRequest, NodeEvent};
+use ic_proto::CameraOpts;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, warn};
@@ -157,6 +158,9 @@ where
             Ok(r) => r,
             Err(_) => return Ok(()), // client closed
         };
+        if let IpcRequest::WatchCamera { device, opts } = req {
+            return camera_feed(node, &device, opts, rd, wr).await;
+        }
         if req == IpcRequest::Watch {
             let mut events = node.subscribe();
             write_frame(&mut wr, &IpcReply::Ok).await?;
@@ -177,9 +181,81 @@ where
     }
 }
 
-/// Client side, used by the command line (and later the tray).
+/// A camera viewer's connection: frames out, option changes in, until the
+/// viewer closes it.
+async fn camera_feed<R, W>(node: Node, device: &str, opts: CameraOpts, mut rd: R, mut wr: W) -> Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin,
+{
+    let mut watch = match node.watch_camera(device, opts).await {
+        Ok(w) => w,
+        Err(e) => return write_frame(&mut wr, &IpcReply::Error(format!("{e:#}"))).await,
+    };
+    write_frame(&mut wr, &IpcReply::Ok).await?;
+    // Requests are read on their own task: a read can't be cut off halfway.
+    let (req_tx, mut requests) = tokio::sync::mpsc::channel::<IpcRequest>(4);
+    let reader = tokio::spawn(async move {
+        while let Ok(req) = read_frame::<_, IpcRequest>(&mut rd).await {
+            if req_tx.send(req).await.is_err() {
+                break;
+            }
+        }
+    });
+    let result: Result<()> = async {
+        loop {
+            tokio::select! {
+                f = watch.feed.recv() => match f {
+                    Some(f) => write_frame(&mut wr, &IpcReply::Camera(f)).await?,
+                    None => return Ok(()),
+                },
+                req = requests.recv() => match req {
+                    Some(IpcRequest::CameraOptions { opts }) => {
+                        if let Err(e) = node.set_camera_opts(&watch.device, opts).await {
+                            debug!("camera options not applied: {e:#}");
+                        }
+                    }
+                    Some(_) => {}
+                    None => return Ok(()), // the viewer closed
+                },
+            }
+        }
+    }
+    .await;
+    reader.abort();
+    node.unwatch_camera(&watch.device, watch.viewer).await;
+    result
+}
+
+/// Client side, used by the command line, the tray and the camera viewer.
 pub struct Client {
     stream: imp::ClientStream,
+}
+
+/// Frames of a camera opened with [`Client::watch_camera`].
+pub struct CameraReader {
+    rd: tokio::io::ReadHalf<imp::ClientStream>,
+}
+
+impl CameraReader {
+    pub async fn next(&mut self) -> Result<CameraFeed> {
+        match read_frame(&mut self.rd).await? {
+            IpcReply::Camera(f) => Ok(f),
+            IpcReply::Error(e) => bail!(e),
+            other => bail!("unexpected reply: {other:?}"),
+        }
+    }
+}
+
+/// Changes the options of a camera opened with [`Client::watch_camera`].
+pub struct CameraControl {
+    wr: tokio::io::WriteHalf<imp::ClientStream>,
+}
+
+impl CameraControl {
+    pub async fn set_opts(&mut self, opts: CameraOpts) -> Result<()> {
+        write_frame(&mut self.wr, &IpcRequest::CameraOptions { opts }).await
+    }
 }
 
 impl Client {
@@ -199,6 +275,17 @@ impl Client {
     /// Turns this connection into an event stream.
     pub async fn watch(&mut self) -> Result<()> {
         self.call(&IpcRequest::Watch).await.map(|_| ())
+    }
+
+    /// Opens a device's camera on this connection. Closing both halves closes it.
+    pub async fn watch_camera(
+        mut self,
+        device: &str,
+        opts: CameraOpts,
+    ) -> Result<(CameraReader, CameraControl)> {
+        self.call(&IpcRequest::WatchCamera { device: device.to_string(), opts }).await?;
+        let (rd, wr) = tokio::io::split(self.stream);
+        Ok((CameraReader { rd }, CameraControl { wr }))
     }
 
     pub async fn next_event(&mut self) -> Result<NodeEvent> {

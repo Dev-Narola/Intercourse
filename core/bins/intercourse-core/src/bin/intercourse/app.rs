@@ -110,6 +110,8 @@ async fn run(settings: daemon::Settings, ipc_name: String) -> Result<()> {
         prompts: Mutex::default(),
         declined: Mutex::default(),
         sound_to: Mutex::default(),
+        cameras: Mutex::default(),
+        ipc_name,
     }));
     app.refresh();
     let s = node.status();
@@ -184,6 +186,10 @@ struct Inner {
     declined: Mutex<HashSet<u64>>,
     /// Where this PC's sound went last, to announce changes.
     sound_to: Mutex<Option<String>>,
+    /// Devices whose camera is open here.
+    cameras: Mutex<HashSet<String>>,
+    /// The core's IPC name, for the camera viewer.
+    ipc_name: String,
 }
 
 #[derive(Clone)]
@@ -223,6 +229,7 @@ impl App {
             sound_to: sound.sending_to.clone(),
             sound_follow: sound.follow,
             sound_from: sound.playing_from.iter().map(name_of).collect(),
+            camera_from: self.cameras.lock().unwrap().iter().map(name_of).collect(),
         });
     }
 
@@ -302,6 +309,17 @@ impl App {
                         None => self.tray.notify("Sound is back on this PC", "", None),
                     }
                 }
+            }
+            NodeEvent::Camera { device, live, sending: false } => {
+                let mut cams = self.cameras.lock().unwrap();
+                if live {
+                    cams.insert(device);
+                } else {
+                    cams.remove(&device);
+                }
+            }
+            NodeEvent::DeviceOffline { id, .. } | NodeEvent::Unpaired { id, .. } => {
+                self.cameras.lock().unwrap().remove(&id);
             }
             _ => {}
         }
@@ -433,7 +451,26 @@ impl App {
                 }
                 self.refresh();
             }
+            TrayAction::OpenCamera(id) => {
+                if let Err(e) = self.open_camera(&id) {
+                    self.tray.notify("Couldn't open the camera", &format!("{e:#}"), None);
+                }
+            }
             TrayAction::Quit => {}
         }
+    }
+
+    /// The camera viewer is a program of its own: its decoder's memory goes
+    /// away with its window.
+    fn open_camera(&self, id: &str) -> Result<()> {
+        let exe = std::env::current_exe()?.with_file_name("intercourse-viewer.exe");
+        if !exe.exists() {
+            bail!("{} is missing; reinstall Intercourse", exe.display());
+        }
+        std::process::Command::new(&exe)
+            .args(["--ipc", &self.ipc_name, id])
+            .spawn()
+            .with_context(|| format!("can't start {}", exe.display()))?;
+        Ok(())
     }
 }

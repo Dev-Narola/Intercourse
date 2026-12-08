@@ -3,6 +3,7 @@ package app.intercourse
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -40,7 +41,12 @@ object CoreHub {
         val app = ctx.applicationContext
         val data = File(app.filesDir, "core").apply { mkdirs() }
         val err = Native.start(data.absolutePath, downloadsDir(app).absolutePath, deviceName(app))
-        if (err == null) started = true else Log.e(TAG, "core didn't start: $err")
+        if (err == null) {
+            started = true
+            Native.setCameraSource(app.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY))
+        } else {
+            Log.e(TAG, "core didn't start: $err")
+        }
         return err
     }
 

@@ -110,42 +110,76 @@ class _Banner extends StatelessWidget {
   }
 }
 
-/// The top card: this phone, what it's connected to, and the two everyday actions.
-/// "Playing sound from Desktop", with a Stop button.
-class _NowPlaying extends StatelessWidget {
-  const _NowPlaying({required this.state});
+/// Something running for another device, with a Stop button:
+/// "Playing sound from Desktop", "Camera & mic in use by Desktop".
+class _LiveBanner extends StatelessWidget {
+  const _LiveBanner({required this.icon, required this.text, required this.onStop, this.color = Ic.accent});
+  final IconData icon;
+  final String text;
+  final VoidCallback onStop;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    final tint = CupertinoDynamicColor.resolve(color, context);
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
+      decoration: ShapeDecoration(
+        color: tint.withValues(alpha: 0.12),
+        shape: ContinuousRectangleBorder(borderRadius: BorderRadius.circular(Ic.rControl * 2)),
+      ),
+      child: Row(children: [
+        Icon(icon, size: 20, color: tint),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Text(text, style: Ic.subhead.tint(Ic.label, context), overflow: TextOverflow.ellipsis),
+        ),
+        CupertinoButton(
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          minimumSize: const Size(30, 30),
+          onPressed: onStop,
+          child: Text('Stop', style: Ic.text(15, 20, FontWeight.w600).copyWith(color: tint)),
+        ),
+      ]),
+    );
+  }
+}
+
+/// What this phone is doing for the other devices right now.
+class _Live extends StatelessWidget {
+  const _Live({required this.state});
   final AppState state;
 
   @override
   Widget build(BuildContext context) {
     final from = state.playingFrom.map(state.nameOf).toList();
-    final names = from.length == 1 ? from.first : '${from.length} devices';
-    return Container(
-      padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
-      decoration: ShapeDecoration(
-        color: CupertinoDynamicColor.resolve(Ic.accent, context).withValues(alpha: 0.12),
-        shape: ContinuousRectangleBorder(borderRadius: BorderRadius.circular(Ic.rControl * 2)),
-      ),
-      child: Row(children: [
-        Icon(CupertinoIcons.headphones, size: 20, color: CupertinoDynamicColor.resolve(Ic.accent, context)),
-        const SizedBox(width: 10),
-        Expanded(
-          child: Text('Playing sound from $names',
-              style: Ic.subhead.tint(Ic.label, context), overflow: TextOverflow.ellipsis),
+    final camera = state.cameraTo;
+    return Column(children: [
+      if (camera != null)
+        Padding(
+          padding: const EdgeInsets.only(top: 14),
+          child: _LiveBanner(
+            icon: CupertinoIcons.videocam_fill,
+            color: Ic.ok,
+            text: '${state.cameraMic ? 'Camera & mic' : 'Camera'} in use by ${state.nameOf(camera)}',
+            onStop: state.stopCamera,
+          ),
         ),
-        CupertinoButton(
-          padding: const EdgeInsets.symmetric(horizontal: 10),
-          minimumSize: const Size(30, 30),
-          onPressed: () async {
-            for (final id in List.of(state.playingFrom)) {
-              final err = await state.wantSound(id, false);
-              if (err != null) state.toast("Couldn't stop: $err");
-            }
-          },
-          child: Text('Stop', style: Ic.text(15, 20, FontWeight.w600).tint(Ic.accent, context)),
+      if (from.isNotEmpty)
+        Padding(
+          padding: const EdgeInsets.only(top: 14),
+          child: _LiveBanner(
+            icon: CupertinoIcons.headphones,
+            text: 'Playing sound from ${from.length == 1 ? from.first : '${from.length} devices'}',
+            onStop: () async {
+              for (final id in List.of(state.playingFrom)) {
+                final err = await state.wantSound(id, false);
+                if (err != null) state.toast("Couldn't stop: $err");
+              }
+            },
+          ),
         ),
-      ]),
-    );
+    ]);
   }
 }
 
@@ -201,12 +235,9 @@ class _ThisPhoneCard extends StatelessWidget {
             AnimatedSize(
               duration: const Duration(milliseconds: 250),
               curve: Curves.easeOutCubic,
-              child: state.playingFrom.isEmpty
+              child: state.playingFrom.isEmpty && state.cameraTo == null
                   ? const SizedBox(width: double.infinity)
-                  : Padding(
-                      padding: const EdgeInsets.only(top: 14),
-                      child: _NowPlaying(state: state),
-                    ),
+                  : _Live(state: state),
             ),
             const SizedBox(height: 16),
             Row(children: [

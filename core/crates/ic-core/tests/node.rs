@@ -366,6 +366,129 @@ impl ic_core::audio::AudioBackend for FakeAudio {
     fn mute_local(&self, muted: bool) {
         self.muted.store(muted, std::sync::atomic::Ordering::Relaxed);
     }
+
+    fn capture_mic(
+        &self,
+        mut on_pcm: ic_core::audio::PcmSink,
+    ) -> anyhow::Result<ic_core::audio::AudioHandle> {
+        let fmt = ic_proto::AudioFormat { rate: 48_000, channels: 1 };
+        let chunk = vec![700i16; 480];
+        Ok(Self::every_10ms(move || on_pcm(&chunk, fmt)))
+    }
+}
+
+async fn camera_feed(w: &mut ic_core::camera::CameraWatch) -> ic_proto::ipc::CameraFeed {
+    tokio::time::timeout(Duration::from_secs(10), w.feed.recv())
+        .await
+        .expect("a camera feed item in time")
+        .expect("camera feed open")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phone_camera_and_mic_reach_the_pc() {
+    use ic_proto::ipc::CameraFeed;
+    use ic_proto::{Access, CameraOpts, Facing};
+    use std::sync::Arc;
+
+    let pc = node("PC").await;
+    let phone = node("Phone").await;
+    pair(&pc, &phone).await;
+    let pc_audio = Arc::new(FakeAudio::new(true));
+    pc.set_audio_backend(pc_audio.clone());
+    phone.set_audio_backend(Arc::new(FakeAudio::new(false)));
+
+    // No camera to share (not a phone app): refused with a reason.
+    let mut w = pc.watch_camera(&phone.id(), CameraOpts::default()).await.unwrap();
+    assert_eq!(camera_feed(&mut w).await, CameraFeed::Waiting);
+    match camera_feed(&mut w).await {
+        CameraFeed::Stopped { message } => assert!(message.contains("no camera"), "{message}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    pc.unwatch_camera(&w.device, w.viewer).await;
+
+    // The phone app has a camera. Permission is "Ask" by default.
+    phone.set_camera_source(true);
+    let mut ev = phone.subscribe();
+    let mut pc_ev = pc.subscribe();
+    let opts = CameraOpts { facing: Facing::Front, height: 480, fps: 30, mic: true };
+    let mut w = pc.watch_camera(&phone.id(), opts).await.unwrap();
+    let e = next(&mut ev, "camera wanted", |e| matches!(e, NodeEvent::CameraWanted { .. })).await;
+    assert_eq!(
+        e,
+        NodeEvent::CameraWanted { device: pc.id(), name: "PC".into(), opts: Some(opts), ask: true }
+    );
+
+    // The user allowed it; the app started the camera and its encoder.
+    phone.camera_started(&pc.id(), 640, 480, true).await.unwrap();
+    let frames = {
+        let phone = phone.clone();
+        tokio::spawn(async move {
+            for i in 0..90u64 {
+                let key = i % 30 == 0;
+                let data = [0, 0, 0, 1, if key { 0x65 } else { 0x41 }, i as u8];
+                phone.video_frame(&data, i * 33_333, key, 90);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+    };
+    assert_eq!(camera_feed(&mut w).await, CameraFeed::Waiting);
+    assert_eq!(camera_feed(&mut w).await, CameraFeed::Started { width: 640, height: 480 });
+    let mut got = Vec::new();
+    while got.len() < 20 {
+        match camera_feed(&mut w).await {
+            CameraFeed::Frame { pts_us, key, rotation, data } => {
+                assert_eq!(rotation, 90, "the phone's orientation reaches the viewer");
+                got.push((pts_us, key, data))
+            }
+            other => panic!("expected frames, got {other:?}"),
+        }
+    }
+    assert!(got[0].1, "the viewer starts at a keyframe");
+    assert!(got.windows(2).all(|p| p[0].0 < p[1].0), "frames arrive in order");
+    assert_eq!(got[0].2[..4], [0, 0, 0, 1]);
+    next(&mut pc_ev, "camera live", |e| matches!(e, NodeEvent::Camera { live: true, sending: false, .. }))
+        .await;
+
+    // The phone's mic plays on the PC.
+    let heard_mic = || pc_audio.heard.lock().unwrap().iter().filter(|&&s| s == 700).count() > 4410;
+    eventually("the PC hears the phone's mic", heard_mic).await;
+
+    // Switching cameras from the PC: no new question for the user.
+    pc.set_camera_opts(&phone.id(), CameraOpts { facing: Facing::Back, ..opts }).await.unwrap();
+    let e =
+        next(&mut ev, "new options", |e| matches!(e, NodeEvent::CameraWanted { opts: Some(_), .. })).await;
+    assert!(
+        matches!(e, NodeEvent::CameraWanted { opts: Some(o), ask: false, .. } if o.facing == Facing::Back)
+    );
+
+    // Closing the viewer stops the camera on the phone.
+    frames.await.unwrap();
+    pc.unwatch_camera(&w.device, w.viewer).await;
+    next(&mut ev, "stop the camera", |e| matches!(e, NodeEvent::CameraWanted { opts: None, .. })).await;
+    phone.camera_stopped(&pc.id(), None).await;
+    assert!(!phone.video_frame(&[0, 0, 0, 1, 0x65], 0, true, 0), "nothing is sent any more");
+
+    // The user said no on the phone: the viewer is told why.
+    let mut w = pc.watch_camera(&phone.id(), opts).await.unwrap();
+    assert_eq!(camera_feed(&mut w).await, CameraFeed::Waiting);
+    next(&mut ev, "asked again", |e| matches!(e, NodeEvent::CameraWanted { opts: Some(_), .. })).await;
+    phone.camera_stopped(&pc.id(), Some("Declined on Phone.".into())).await;
+    match camera_feed(&mut w).await {
+        CameraFeed::Stopped { message } => assert_eq!(message, "Declined on Phone."),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    pc.unwatch_camera(&w.device, w.viewer).await;
+
+    // Camera turned off for the PC: refused.
+    let mut perms = phone.permissions(&pc.id()).unwrap();
+    perms.camera = Access::Off;
+    phone.set_permissions(&pc.id(), perms).unwrap();
+    let mut w = pc.watch_camera(&phone.id(), opts).await.unwrap();
+    assert_eq!(camera_feed(&mut w).await, CameraFeed::Waiting);
+    match camera_feed(&mut w).await {
+        CameraFeed::Stopped { message } => assert!(message.contains("doesn't let"), "{message}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

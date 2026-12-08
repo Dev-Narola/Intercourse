@@ -4,6 +4,7 @@
 
 mod api;
 pub mod audio;
+pub mod camera;
 pub mod config;
 pub mod identity;
 pub mod node;

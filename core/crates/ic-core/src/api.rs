@@ -63,6 +63,17 @@ impl Node {
                     self.set_sound_follow(on)?;
                     IpcReply::Sound(self.sound_info())
                 }
+                IpcRequest::WatchCamera { .. } | IpcRequest::CameraOptions { .. } => {
+                    anyhow::bail!("a camera needs a connection of its own (see the IPC server)")
+                }
+                IpcRequest::CameraStarted { device, width, height, mic } => {
+                    self.camera_started(&device, width, height, mic).await?;
+                    IpcReply::Ok
+                }
+                IpcRequest::CameraStopped { device, message } => {
+                    self.camera_stopped(&device, message).await;
+                    IpcReply::Ok
+                }
             })
         }
         .await;

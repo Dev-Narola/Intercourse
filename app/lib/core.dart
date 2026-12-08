@@ -50,6 +50,10 @@ class AppState extends ChangeNotifier {
   /// Devices whose sound plays on this phone now.
   List<String> playingFrom = const [];
 
+  /// The device that sees this phone's camera now, if any, and whether it hears the mic.
+  String? cameraTo;
+  bool cameraMic = false;
+
   /// Short messages for a toast ("Paired with Desktop").
   final _toasts = StreamController<String>.broadcast();
   Stream<String> get toasts => _toasts.stream;
@@ -99,6 +103,9 @@ class AppState extends ChangeNotifier {
       if (status!.pendingPairs.isNotEmpty || status!.pendingFiles.isNotEmpty) _prompts.add(null);
       final sound = await CoreChannel.request('SoundStatus') as Map<String, dynamic>;
       _setSound(sound['Sound'] as Map<String, dynamic>);
+      final cam = await CoreChannel.call<Map<Object?, Object?>>('cameraState');
+      cameraTo = cam?['device'] as String?;
+      cameraMic = cam?['mic'] == true;
       problem = null;
     } catch (e) {
       problem = e is PlatformException ? (e.message ?? e.code) : e.toString();
@@ -192,6 +199,20 @@ class AppState extends ChangeNotifier {
     playingFrom = [for (final id in v['playing_from'] as List? ?? const []) id as String];
   }
 
+  /// Turns off the camera (and mic) a PC is using.
+  Future<void> stopCamera() async {
+    cameraTo = null;
+    notifyListeners();
+    await CoreChannel.call<void>('stopCamera');
+  }
+
+  Future<void> _refreshCamera() async {
+    final cam = await CoreChannel.call<Map<Object?, Object?>>('cameraState');
+    cameraTo = cam?['device'] as String?;
+    cameraMic = cam?['mic'] == true;
+    notifyListeners();
+  }
+
   /// Opens the system file picker, then sends what the user chose.
   Future<String?> sendFiles(String deviceId) => _try(() => CoreChannel.call<String>('sendFiles', deviceId));
 
@@ -255,6 +276,15 @@ class AppState extends ChangeNotifier {
         _trimTransfers();
       case 'Sound':
         _setSound(v as Map<String, dynamic>);
+      case 'Camera':
+        if (v['sending'] == true) {
+          if (v['live'] == true) {
+            cameraTo = v['device'] as String;
+            unawaited(_refreshCamera()); // for the mic
+          } else if (cameraTo == v['device']) {
+            cameraTo = null;
+          }
+        }
       case 'ClipReceived':
         break;
     }

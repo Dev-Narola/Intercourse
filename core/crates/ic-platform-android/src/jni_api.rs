@@ -10,6 +10,8 @@
 //!     @JvmStatic external fun localCopy(text: String)
 //!     @JvmStatic external fun sendFiles(device: String, filesJson: String): String
 //!     @JvmStatic external fun setState(json: String): String?
+//!     @JvmStatic external fun setCameraSource(on: Boolean)
+//!     @JvmStatic external fun videoFrame(buffer: ByteBuffer, offset: Int, size: Int, ptsUs: Long, flags: Int, rotation: Int): Boolean
 //!     @JvmStatic external fun stop()
 //! }
 //! ```
@@ -22,9 +24,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{anyhow, Result};
-use jni::objects::{JClass, JString};
-use jni::sys::{jint, jstring};
+use anyhow::{anyhow, bail, Result};
+use jni::objects::{JByteBuffer, JClass, JString};
+use jni::sys::{jboolean, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 
 use crate::{logging, Bridge};
@@ -158,6 +160,51 @@ pub extern "system" fn Java_app_intercourse_Native_setState<'l>(
     match result {
         Ok(()) => std::ptr::null_mut(),
         Err(e) => to_java(&mut env, &format!("{e:#}")),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_intercourse_Native_setCameraSource<'l>(
+    _env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    on: jboolean,
+) {
+    let _ = guard(|| {
+        bridge()?.set_camera_source(on != JNI_FALSE);
+        Ok(())
+    });
+}
+
+/// One encoder output buffer (a direct `ByteBuffer`, as `MediaCodec` gives
+/// it): read in place, no copy on the Kotlin side. True = make a keyframe.
+#[no_mangle]
+pub extern "system" fn Java_app_intercourse_Native_videoFrame<'l>(
+    env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    buffer: JByteBuffer<'l>,
+    offset: jint,
+    size: jint,
+    pts_us: jlong,
+    flags: jint,
+    rotation: jint,
+) -> jboolean {
+    let result = guard(|| {
+        let b = bridge()?;
+        let addr = env.get_direct_buffer_address(&buffer)?;
+        let capacity = env.get_direct_buffer_capacity(&buffer)?;
+        let (offset, size) = (usize::try_from(offset)?, usize::try_from(size)?);
+        if addr.is_null() || offset.checked_add(size).is_none_or(|end| end > capacity) {
+            bail!("bad video buffer");
+        }
+        // SAFETY: a direct buffer of `capacity` bytes, which the app keeps
+        // (and doesn't touch) until this call returns; the range is checked.
+        let data = unsafe { std::slice::from_raw_parts(addr.add(offset), size) };
+        Ok(b.video_buffer(data, pts_us.max(0) as u64, flags, rotation.rem_euclid(360) as u16))
+    });
+    if matches!(result, Ok(true)) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
     }
 }
 

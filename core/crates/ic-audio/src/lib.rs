@@ -19,6 +19,10 @@ use tracing::{debug, info, warn};
 
 type MuteFn = Box<dyn Fn(bool) + Send + Sync>;
 
+/// Name of the VB-Audio virtual cable's playback side. What plays into it
+/// comes out of "CABLE Output", which call apps can pick as a microphone.
+const CABLE_INPUT: &str = "CABLE Input";
+
 /// The cpal-backed [`AudioBackend`].
 #[derive(Default)]
 pub struct CpalAudio {
@@ -47,11 +51,11 @@ impl AudioBackend for CpalAudio {
         if !self.can_capture() {
             bail!("this device can't capture what it plays");
         }
-        run(Kind::Loopback(on_pcm))
+        run(Target::Loopback, Callback::Capture(on_pcm))
     }
 
     fn open_output(&self, fill: PcmSource) -> Result<AudioHandle> {
-        run(Kind::Output(fill))
+        run(Target::Speakers, Callback::Play(fill))
     }
 
     fn mute_local(&self, muted: bool) {
@@ -59,32 +63,50 @@ impl AudioBackend for CpalAudio {
             m(muted);
         }
     }
-}
 
-enum Kind {
-    Loopback(PcmSink),
-    Output(PcmSource),
-}
+    fn capture_mic(&self, on_pcm: PcmSink) -> Result<AudioHandle> {
+        run(Target::Mic, Callback::Capture(on_pcm))
+    }
 
-impl Kind {
-    fn is_loopback(&self) -> bool {
-        matches!(self, Kind::Loopback(_))
+    fn open_mic_output(&self, fill: PcmSource) -> Result<AudioHandle> {
+        run(Target::MicOut, Callback::Play(fill))
     }
 }
 
-/// Starts the stream on its own thread and returns once it plays (or failed).
-fn run(kind: Kind) -> Result<AudioHandle> {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Target {
+    /// Capture what the default output plays.
+    Loopback,
+    /// Capture the default microphone.
+    Mic,
+    /// Play on the default output.
+    Speakers,
+    /// Play another device's mic: into the virtual cable if installed, so
+    /// call apps can use it, else on the default output.
+    MicOut,
+}
+
+enum Callback {
+    Capture(PcmSink),
+    Play(PcmSource),
+}
+
+/// Starts the stream on its own thread and returns once it runs (or failed).
+fn run(target: Target, cb: Callback) -> Result<AudioHandle> {
     let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
-    let what = if kind.is_loopback() { "capture" } else { "output" };
+    let what = format!("{target:?}").to_lowercase();
     std::thread::Builder::new().name(format!("ic-audio-{what}")).spawn(move || {
-        let cb = Arc::new(Mutex::new(kind));
+        let cb = Arc::new(Mutex::new(cb));
         let mut ready = Some(ready_tx);
         loop {
             let failed = Arc::new(AtomicBool::new(false));
-            match build(&cb, failed.clone()) {
-                Ok((stream, format)) => {
-                    info!("audio {what} running: {} Hz, {} channels", format.rate, format.channels);
+            match build(target, &cb, failed.clone()) {
+                Ok((stream, format, device)) => {
+                    info!(
+                        "audio {what} running on {device}: {} Hz, {} channels",
+                        format.rate, format.channels
+                    );
                     if let Some(tx) = ready.take() {
                         let _ = tx.send(Ok(()));
                     }
@@ -116,17 +138,46 @@ fn run(kind: Kind) -> Result<AudioHandle> {
     Ok(AudioHandle::new(stop_tx))
 }
 
-fn build(cb: &Arc<Mutex<Kind>>, failed: Arc<AtomicBool>) -> Result<(cpal::Stream, AudioFormat)> {
+fn device_name(d: &cpal::Device) -> String {
+    d.description().map(|d| d.name().to_string()).unwrap_or_else(|_| "the default device".into())
+}
+
+/// The virtual cable's playback device, if it is installed.
+fn find_cable(host: &cpal::Host) -> Option<cpal::Device> {
+    if cfg!(target_os = "android") {
+        return None;
+    }
+    host.output_devices().ok()?.find(|d| device_name(d).contains(CABLE_INPUT))
+}
+
+fn build(
+    target: Target,
+    cb: &Arc<Mutex<Callback>>,
+    failed: Arc<AtomicBool>,
+) -> Result<(cpal::Stream, AudioFormat, String)> {
     let host = cpal::default_host();
-    let device = host.default_output_device().context("no audio output device")?;
+    let device = match target {
+        Target::Mic => host.default_input_device().context("no microphone")?,
+        Target::MicOut => match find_cable(&host) {
+            Some(d) => d,
+            None => host.default_output_device().context("no audio output device")?,
+        },
+        Target::Loopback | Target::Speakers => {
+            host.default_output_device().context("no audio output device")?
+        }
+    };
     let (config, sample_format) = if cfg!(target_os = "android") {
         // AAudio converts to the device's own format itself.
+        let channels = if target == Target::Mic { 1 } else { 2 };
         (
-            StreamConfig { channels: 2, sample_rate: 48_000, buffer_size: cpal::BufferSize::Default },
+            StreamConfig { channels, sample_rate: 48_000, buffer_size: cpal::BufferSize::Default },
             SampleFormat::F32,
         )
     } else {
-        let supported = device.default_output_config().context("no output format")?;
+        let supported = match target {
+            Target::Mic => device.default_input_config().context("no microphone format")?,
+            _ => device.default_output_config().context("no output format")?,
+        };
         (supported.config(), supported.sample_format())
     };
     let format = AudioFormat { rate: config.sample_rate, channels: config.channels.min(255) as u8 };
@@ -136,8 +187,8 @@ fn build(cb: &Arc<Mutex<Kind>>, failed: Arc<AtomicBool>) -> Result<(cpal::Stream
             failed.store(true, Ordering::Relaxed);
         }
     };
-    let loopback = cb.lock().unwrap().is_loopback();
-    let stream = match (loopback, sample_format) {
+    let capture = matches!(target, Target::Loopback | Target::Mic);
+    let stream = match (capture, sample_format) {
         (true, SampleFormat::F32) => {
             let cb = cb.clone();
             let mut buf = Vec::<i16>::new();
@@ -146,7 +197,7 @@ fn build(cb: &Arc<Mutex<Kind>>, failed: Arc<AtomicBool>) -> Result<(cpal::Stream
                 move |data: &[f32], _: &_| {
                     buf.clear();
                     buf.extend(data.iter().map(|&s| f32_to_i16(s)));
-                    if let Kind::Loopback(sink) = &mut *cb.lock().unwrap() {
+                    if let Callback::Capture(sink) = &mut *cb.lock().unwrap() {
                         sink(&buf, format);
                     }
                 },
@@ -159,7 +210,7 @@ fn build(cb: &Arc<Mutex<Kind>>, failed: Arc<AtomicBool>) -> Result<(cpal::Stream
             device.build_input_stream::<i16, _, _>(
                 config,
                 move |data: &[i16], _: &_| {
-                    if let Kind::Loopback(sink) = &mut *cb.lock().unwrap() {
+                    if let Callback::Capture(sink) = &mut *cb.lock().unwrap() {
                         sink(data, format);
                     }
                 },
@@ -174,7 +225,7 @@ fn build(cb: &Arc<Mutex<Kind>>, failed: Arc<AtomicBool>) -> Result<(cpal::Stream
                 config,
                 move |data: &mut [f32], _: &_| {
                     buf.resize(data.len(), 0);
-                    if let Kind::Output(fill) = &mut *cb.lock().unwrap() {
+                    if let Callback::Play(fill) = &mut *cb.lock().unwrap() {
                         fill(&mut buf, format);
                     }
                     for (d, s) in data.iter_mut().zip(&buf) {
@@ -190,7 +241,7 @@ fn build(cb: &Arc<Mutex<Kind>>, failed: Arc<AtomicBool>) -> Result<(cpal::Stream
             device.build_output_stream::<i16, _, _>(
                 config,
                 move |data: &mut [i16], _: &_| {
-                    if let Kind::Output(fill) = &mut *cb.lock().unwrap() {
+                    if let Callback::Play(fill) = &mut *cb.lock().unwrap() {
                         fill(data, format);
                     }
                 },
@@ -201,7 +252,7 @@ fn build(cb: &Arc<Mutex<Kind>>, failed: Arc<AtomicBool>) -> Result<(cpal::Stream
         (_, other) => bail!("unsupported sample format {other}"),
     };
     stream.play()?;
-    Ok((stream, format))
+    Ok((stream, format, device_name(&device)))
 }
 
 fn f32_to_i16(s: f32) -> i16 {

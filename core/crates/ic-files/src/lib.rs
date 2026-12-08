@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
 use ic_proto::framing::write_frame;
-use ic_proto::{FileEntry, FileStreamHeader};
+use ic_proto::{FileEntry, FileStreamHeader, StreamHeader};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const CHUNK: usize = 64 * 1024;
@@ -155,7 +155,7 @@ pub async fn send_file(
     path: &Path,
     progress: &mut (dyn FnMut(u64) + Send),
 ) -> Result<()> {
-    write_frame(send, header).await?;
+    write_frame(send, &StreamHeader::File(header.clone())).await?;
     let mut f =
         tokio::fs::File::open(path).await.with_context(|| format!("can't open {}", path.display()))?;
     let mut hasher = blake3::Hasher::new();

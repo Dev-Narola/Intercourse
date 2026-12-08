@@ -46,6 +46,15 @@ pub trait AudioBackend: Send + Sync {
     fn open_output(&self, fill: PcmSource) -> Result<AudioHandle>;
     /// Silences or restores this device's own speakers while its sound plays elsewhere.
     fn mute_local(&self, _muted: bool) {}
+    /// Starts capturing the microphone (a phone sending it to a PC).
+    fn capture_mic(&self, _on_pcm: PcmSink) -> Result<AudioHandle> {
+        bail!("this device has no microphone")
+    }
+    /// Where another device's microphone plays: a virtual cable that other
+    /// apps record from, if there is one, else the default output.
+    fn open_mic_output(&self, fill: PcmSource) -> Result<AudioHandle> {
+        self.open_output(fill)
+    }
 }
 
 /// Buffered before a stream starts playing, and kept after a hiccup.
@@ -64,6 +73,10 @@ pub(crate) struct AudioState {
     next_stream: u8,
     mixer: Arc<Mutex<Mixer>>,
     output: Option<AudioHandle>,
+    /// Other devices' microphones (camera & mic, PRD F6), played apart from their sound.
+    mic_mixer: Arc<Mutex<Mixer>>,
+    mic_output: Option<AudioHandle>,
+    next_mic_stream: u8,
     /// What this device last told its peers about itself.
     pub(crate) local_state: Option<DeviceState>,
     /// Peers that currently report earbuds or headphones, most recent last.
@@ -175,12 +188,13 @@ impl Node {
             if !backend.can_capture() {
                 bail!("this device can't send its sound");
             }
-            a.next_stream = a.next_stream.wrapping_add(1);
+            a.next_stream = (a.next_stream + 1) % datagram::MIC_STREAM;
             (backend, a.next_stream)
         };
         self.stop_route();
 
-        let mut sender = Packetizer::new(stream, conn, tx);
+        let mut sender =
+            Packetizer::new(stream, conn, tx, |stream, format| Msg::AudioStart { stream, format });
         let capture = backend.capture_playback(Box::new(move |pcm, format| sender.push(pcm, format)))?;
         backend.mute_local(true);
         info!("sending sound to {}", self.peer_name(target));
@@ -261,6 +275,24 @@ impl Node {
                     self.emit_sound();
                 }
             }
+            Msg::MicStart { stream, format } => {
+                if !self.camera_watching(peer) {
+                    debug!("ignoring the mic of {}: not watching its camera", self.peer_name(peer));
+                    return;
+                }
+                if format.channels == 0 || format.rate < 8_000 || format.rate > 192_000 {
+                    return;
+                }
+                let mixer = self.inner.audio.lock().unwrap().mic_mixer.clone();
+                mixer.lock().unwrap().add(peer, stream, format);
+                info!("playing the mic of {}", self.peer_name(peer));
+                self.ensure_mic_output();
+            }
+            Msg::MicStop { stream } => {
+                let mixer = self.inner.audio.lock().unwrap().mic_mixer.clone();
+                mixer.lock().unwrap().sources.remove(&(peer.to_string(), stream));
+                self.close_output_if_unused();
+            }
             Msg::AudioWant { on } => {
                 let to_peer =
                     self.inner.audio.lock().unwrap().route.as_ref().is_some_and(|r| r.target == peer);
@@ -307,6 +339,8 @@ impl Node {
             m.sources.retain(|(p, _), _| p != peer);
             before != m.sources.len()
         };
+        let mic = self.inner.audio.lock().unwrap().mic_mixer.clone();
+        mic.lock().unwrap().sources.retain(|(p, _), _| p != peer);
         if removed {
             self.close_output_if_unused();
             self.emit_sound();
@@ -318,10 +352,25 @@ impl Node {
     pub(crate) async fn datagram_loop(self, peer: String, conn: quinn::Connection) {
         while let Ok(d) = conn.read_datagram().await {
             let Some((stream, seq, samples)) = datagram::parse_audio(&d) else { continue };
-            let mixer = self.inner.audio.lock().unwrap().mixer.clone();
+            let mic = stream & datagram::MIC_STREAM != 0;
+            let mixer = {
+                let a = self.inner.audio.lock().unwrap();
+                if mic {
+                    a.mic_mixer.clone()
+                } else {
+                    a.mixer.clone()
+                }
+            };
             let known = mixer.lock().unwrap().push(&peer, stream, seq, samples);
-            if known && self.inner.audio.lock().unwrap().output.is_none() {
-                self.ensure_output();
+            if known {
+                let a = self.inner.audio.lock().unwrap();
+                let closed = if mic { a.mic_output.is_none() } else { a.output.is_none() };
+                drop(a);
+                match (closed, mic) {
+                    (true, false) => self.ensure_output(),
+                    (true, true) => self.ensure_mic_output(),
+                    _ => {}
+                }
             }
         }
     }
@@ -329,23 +378,67 @@ impl Node {
     /// Stops sending and playing (on quit): the speakers are unmuted again.
     pub(crate) fn audio_shutdown(&self) {
         self.stop_route();
-        let mixer = {
+        let (mixer, mic) = {
             let mut a = self.inner.audio.lock().unwrap();
             a.output = None;
-            a.mixer.clone()
+            a.mic_output = None;
+            (a.mixer.clone(), a.mic_mixer.clone())
         };
         mixer.lock().unwrap().sources.clear();
+        mic.lock().unwrap().sources.clear();
     }
 
-    /// Closes the output after a while without sound (checked by the maintenance loop).
+    /// Closes outputs after a while without sound (checked by the maintenance loop).
     pub(crate) fn audio_tick(&self) {
-        let idle = {
-            let a = self.inner.audio.lock().unwrap();
-            a.output.is_some() && a.mixer.lock().unwrap().idle_for() > IDLE_CLOSE
-        };
-        if idle {
+        let mut a = self.inner.audio.lock().unwrap();
+        if a.output.is_some() && a.mixer.lock().unwrap().idle_for() > IDLE_CLOSE {
             debug!("no sound for a while: closing the output");
-            self.inner.audio.lock().unwrap().output = None;
+            a.output = None;
+        }
+        if a.mic_output.is_some() && a.mic_mixer.lock().unwrap().idle_for() > IDLE_CLOSE {
+            a.mic_output = None;
+        }
+    }
+
+    /// Starts sending this device's microphone to `peer`. Stops when dropped.
+    pub(crate) fn start_mic(&self, peer: &str) -> Result<MicSend> {
+        let conn = self.session_conn(peer).context("that device is offline")?;
+        let tx = self.session_tx(peer).context("that device is offline")?;
+        let (backend, stream) = {
+            let mut a = self.inner.audio.lock().unwrap();
+            let backend = a.backend.clone().context("this device has no microphone")?;
+            a.next_mic_stream = a.next_mic_stream.wrapping_add(1) & !datagram::MIC_STREAM;
+            (backend, a.next_mic_stream | datagram::MIC_STREAM)
+        };
+        let mut sender =
+            Packetizer::new(stream, conn, tx.clone(), |stream, format| Msg::MicStart { stream, format });
+        sender.keep_silence = true;
+        let capture = backend.capture_mic(Box::new(move |pcm, format| sender.push(pcm, format)))?;
+        info!("sending the mic to {}", self.peer_name(peer));
+        Ok(MicSend { stream, tx, _capture: capture })
+    }
+
+    fn ensure_mic_output(&self) {
+        let (backend, mixer) = {
+            let a = self.inner.audio.lock().unwrap();
+            if a.mic_output.is_some() {
+                return;
+            }
+            match &a.backend {
+                Some(b) => (b.clone(), a.mic_mixer.clone()),
+                None => return warn!("a mic arrived but this device has no audio output"),
+            }
+        };
+        mixer.lock().unwrap().touch();
+        let fill = mixer.clone();
+        match backend.open_mic_output(Box::new(move |out, format| fill.lock().unwrap().fill(out, format))) {
+            Ok(h) => {
+                let mut a = self.inner.audio.lock().unwrap();
+                if a.mic_output.is_none() {
+                    a.mic_output = Some(h);
+                }
+            }
+            Err(e) => warn!("could not open an output for the mic: {e:#}"),
         }
     }
 
@@ -378,10 +471,26 @@ impl Node {
         if a.mixer.lock().unwrap().sources.is_empty() {
             a.output = None;
         }
+        if a.mic_mixer.lock().unwrap().sources.is_empty() {
+            a.mic_output = None;
+        }
     }
 
     fn emit_sound(&self) {
         self.emit(NodeEvent::Sound(self.sound_info()));
+    }
+}
+
+/// A microphone being sent to a device. Dropping it stops the capture.
+pub(crate) struct MicSend {
+    stream: u8,
+    tx: tokio::sync::mpsc::Sender<Msg>,
+    _capture: AudioHandle,
+}
+
+impl Drop for MicSend {
+    fn drop(&mut self) {
+        let _ = self.tx.try_send(Msg::MicStop { stream: self.stream });
     }
 }
 
@@ -390,14 +499,22 @@ struct Packetizer {
     stream: u8,
     conn: quinn::Connection,
     tx: tokio::sync::mpsc::Sender<Msg>,
+    start: fn(u8, AudioFormat) -> Msg,
     format: Option<AudioFormat>,
     pending: Vec<i16>,
     seq: u32,
+    /// Send silent packets too (a mic: the gap would read as a dropout).
+    keep_silence: bool,
 }
 
 impl Packetizer {
-    fn new(stream: u8, conn: quinn::Connection, tx: tokio::sync::mpsc::Sender<Msg>) -> Self {
-        Self { stream, conn, tx, format: None, pending: Vec::new(), seq: 0 }
+    fn new(
+        stream: u8,
+        conn: quinn::Connection,
+        tx: tokio::sync::mpsc::Sender<Msg>,
+        start: fn(u8, AudioFormat) -> Msg,
+    ) -> Self {
+        Self { stream, conn, tx, start, format: None, pending: Vec::new(), seq: 0, keep_silence: false }
     }
 
     /// Called on the capture thread: never blocks.
@@ -407,7 +524,7 @@ impl Packetizer {
         if self.format != Some(out) {
             self.format = Some(out);
             self.pending.clear();
-            let _ = self.tx.try_send(Msg::AudioStart { stream: self.stream, format: out });
+            let _ = self.tx.try_send((self.start)(self.stream, out));
         }
         let out_ch = out.channels as usize;
         for frame in pcm.chunks_exact(in_ch) {
@@ -421,7 +538,7 @@ impl Packetizer {
         let chunk = frames * out_ch;
         while self.pending.len() >= chunk {
             let samples = &self.pending[..chunk];
-            if samples.iter().any(|&s| s != 0) {
+            if self.keep_silence || samples.iter().any(|&s| s != 0) {
                 let d = datagram::audio(self.stream, self.seq, samples);
                 if let Err(e) = self.conn.send_datagram(d.into()) {
                     debug!("audio datagram not sent: {e}");

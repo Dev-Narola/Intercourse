@@ -10,9 +10,14 @@
 //! - `sendFiles(device, json)` sends files the app opened, under their names;
 //! - `setState(json)` reports the phone's state (`DeviceState` as JSON), such as
 //!   earbuds connecting, so PC sound can follow them;
+//! - `setCameraSource(on)` says whether this phone has a camera to share;
+//! - `videoFrame(buffer, offset, size, ptsUs, flags, rotation)` passes one
+//!   output buffer of the app's H.264 encoder (`MediaCodec`) to the PC that
+//!   watches the camera (after `CameraStarted`, see [`Bridge::video_buffer`]);
 //! - `stop()`.
 //!
-//! Sound from PCs plays through AAudio (`ic-audio`), straight from the core.
+//! Sound from PCs plays through AAudio (`ic-audio`), straight from the core,
+//! and so does the mic while a PC watches the camera.
 //!
 //! Kotlin calls these from its own threads, never the main thread: requests
 //! may wait on the network.
@@ -20,6 +25,7 @@
 mod jni_api;
 mod logging;
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -61,6 +67,40 @@ pub struct Bridge {
     rt: tokio::runtime::Runtime,
     node: Node,
     events: Mutex<mpsc::UnboundedReceiver<AppEvent>>,
+    video: Mutex<H264Frames>,
+}
+
+/// `MediaCodec.BufferInfo` flags.
+const BUFFER_FLAG_KEY_FRAME: i32 = 1;
+const BUFFER_FLAG_CODEC_CONFIG: i32 = 2;
+
+/// Turns MediaCodec's output into frames a decoder can start from: the codec
+/// config (SPS/PPS) comes once, in its own buffer, and goes in front of every
+/// keyframe, so a viewer that joins (or skips ahead) can decode.
+#[derive(Default)]
+struct H264Frames {
+    config: Vec<u8>,
+}
+
+impl H264Frames {
+    /// The frame to send and whether it is a keyframe, or `None` for config.
+    fn push<'a>(&mut self, data: &'a [u8], flags: i32) -> Option<(Cow<'a, [u8]>, bool)> {
+        if flags & BUFFER_FLAG_CODEC_CONFIG != 0 {
+            self.config = data.to_vec();
+            return None;
+        }
+        let key = flags & BUFFER_FLAG_KEY_FRAME != 0;
+        if key && !self.config.is_empty() && first_nal_type(data) != Some(7) {
+            return Some((Cow::Owned([&self.config[..], data].concat()), true));
+        }
+        Some((Cow::Borrowed(data), key))
+    }
+}
+
+/// Type of the first NAL unit of an Annex-B buffer (7 = SPS).
+fn first_nal_type(data: &[u8]) -> Option<u8> {
+    let rest = data.strip_prefix(&[0, 0, 0, 1]).or_else(|| data.strip_prefix(&[0, 0, 1]))?;
+    rest.first().map(|h| h & 0x1f)
 }
 
 impl Bridge {
@@ -115,7 +155,23 @@ impl Bridge {
             }
         });
         info!("core started for the app");
-        Ok(Bridge { rt, node, events: Mutex::new(rx) })
+        Ok(Bridge { rt, node, events: Mutex::new(rx), video: Mutex::default() })
+    }
+
+    /// Whether this phone has a camera to share with the PCs.
+    pub fn set_camera_source(&self, on: bool) {
+        self.node.set_camera_source(on);
+    }
+
+    /// One output buffer of the app's H.264 encoder (Annex-B), with the
+    /// `MediaCodec.BufferInfo` flags. `rotation`: degrees clockwise to show it
+    /// upright. Returns true when the encoder should make a keyframe now.
+    pub fn video_buffer(&self, data: &[u8], pts_us: u64, flags: i32, rotation: u16) -> bool {
+        let mut video = self.video.lock().unwrap();
+        match video.push(data, flags) {
+            Some((frame, key)) => self.node.video_frame(&frame, pts_us, key, rotation),
+            None => false,
+        }
     }
 
     /// `IpcRequest` JSON in, `IpcReply` JSON out.
@@ -206,6 +262,27 @@ mod tests {
     }
 
     #[test]
+    fn keyframes_carry_the_codec_config() {
+        let mut v = H264Frames::default();
+        let sps_pps = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3];
+        let idr = [0, 0, 0, 1, 0x65, 9, 9];
+        let p = [0, 0, 0, 1, 0x41, 7];
+        // Before the config: passed as is.
+        assert_eq!(v.push(&idr, BUFFER_FLAG_KEY_FRAME), Some((Cow::Borrowed(&idr[..]), true)));
+        assert_eq!(v.push(&sps_pps, BUFFER_FLAG_CODEC_CONFIG), None);
+        let (frame, key) = v.push(&idr, BUFFER_FLAG_KEY_FRAME).unwrap();
+        assert!(key);
+        assert_eq!(frame[..sps_pps.len()], sps_pps);
+        assert_eq!(frame[sps_pps.len()..], idr);
+        assert_eq!(v.push(&p, 0), Some((Cow::Borrowed(&p[..]), false)));
+        // An encoder that already puts the config in front: not doubled.
+        let whole = [&sps_pps[..], &idr[..]].concat();
+        assert_eq!(v.push(&whole, BUFFER_FLAG_KEY_FRAME).unwrap().0.len(), whole.len());
+        assert_eq!(first_nal_type(&[0, 0, 1, 0x67]), Some(7));
+        assert_eq!(first_nal_type(&[1, 2, 3]), None);
+    }
+
+    #[test]
     fn starts_answers_and_stops() {
         let dir = std::env::temp_dir().join(format!("ic-android-{}", std::process::id()));
         let b = Bridge::start_with(&dir.join("data"), &dir.join("Download"), "Test Phone", |o| {
@@ -225,6 +302,11 @@ mod tests {
         assert!(b.set_state_json("{}").is_err());
         let sound = b.request_json("\"SoundStatus\"");
         assert!(sound.contains("\"follow\":true"), "{sound}");
+        b.set_camera_source(true);
+        assert!(!b.video_buffer(&[0, 0, 0, 1, 0x65], 0, BUFFER_FLAG_KEY_FRAME, 90), "nobody watches");
+        let started =
+            b.request_json(r#"{"CameraStarted":{"device":"nobody","width":640,"height":480,"mic":false}}"#);
+        assert!(started.starts_with("{\"Error\""), "{started}");
         b.stop();
         let _ = std::fs::remove_dir_all(dir);
     }

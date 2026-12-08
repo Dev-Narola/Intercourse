@@ -89,6 +89,11 @@ class MainActivity : FlutterActivity() {
                 prefs.edit().putBoolean(m["name"] as String, m["value"] as Boolean).apply()
                 result.success(null)
             }
+            "cameraState" -> result.success(CameraService.state())
+            "stopCamera" -> {
+                CameraService.stopByUser()
+                result.success(null)
+            }
             "appVersion" -> result.success(packageManager.getPackageInfo(packageName, 0).versionName)
             "shareLog" -> {
                 shareLog()

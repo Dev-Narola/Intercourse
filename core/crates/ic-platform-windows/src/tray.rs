@@ -71,11 +71,18 @@ pub struct TrayState {
     pub sound_follow: bool,
     /// Names of devices whose sound plays here.
     pub sound_from: Vec<String>,
+    /// Names of devices whose camera is open here.
+    pub camera_from: Vec<String>,
 }
 
 impl TrayState {
     fn online(&self) -> Vec<&TrayDevice> {
         self.paired.iter().filter(|d| d.online).collect()
+    }
+
+    /// Online devices with a camera to share (phones).
+    fn cameras(&self) -> Vec<&TrayDevice> {
+        self.paired.iter().filter(|d| d.online && d.kind == "Android").collect()
     }
 
     fn name_of(&self, id: &str) -> Option<&str> {
@@ -91,10 +98,14 @@ impl TrayState {
             (None, _, [one]) => format!("Connected to {}", one.name),
             (None, _, many) => format!("{} devices connected", many.len()),
         };
-        match self.sound_to.as_deref().and_then(|id| self.name_of(id)) {
-            Some(to) => format!("Intercourse\n{line}\nSound plays on {to}"),
-            None => format!("Intercourse\n{line}"),
+        let mut tip = format!("Intercourse\n{line}");
+        if let Some(to) = self.sound_to.as_deref().and_then(|id| self.name_of(id)) {
+            tip.push_str(&format!("\nSound plays on {to}"));
         }
+        if !self.camera_from.is_empty() {
+            tip.push_str(&format!("\nCamera from {}", self.camera_from.join(", ")));
+        }
+        tip
     }
 }
 
@@ -111,6 +122,8 @@ pub enum TrayAction {
     /// Play this PC's sound on a device (`None`: here).
     SoundTo(Option<String>),
     SetSoundFollow(bool),
+    /// Show a phone's camera (and play its mic) on this PC.
+    OpenCamera(String),
     Quit,
 }
 
@@ -507,6 +520,10 @@ impl Menu {
             separator(sub);
             let send = Cmd::Do(TrayAction::SendFiles(d.id.clone()));
             self.add(sub, "Send Files\u{2026}", send, Look { grayed: !d.online, ..PLAIN });
+            if d.kind == "Android" {
+                let cam = Cmd::Do(TrayAction::OpenCamera(d.id.clone()));
+                self.add(sub, "Open Camera", cam, Look { grayed: !d.online, ..PLAIN });
+            }
             self.add(sub, "Remove Device\u{2026}", Cmd::Do(TrayAction::Unpair(d.id.clone())), PLAIN);
             let look = Look { checked: d.online, radio: true, ..PLAIN };
             insert(root, &format!("{}\t{}", d.name, d.kind), 0, sub, look);
@@ -548,6 +565,24 @@ impl Menu {
         }
         if !s.sound_from.is_empty() {
             let text = format!("Playing sound from {}", s.sound_from.join(", "));
+            insert(root, &text, 0, std::ptr::null_mut(), GRAY);
+        }
+        match s.cameras().as_slice() {
+            [] => {}
+            [one] => {
+                let cmd = Cmd::Do(TrayAction::OpenCamera(one.id.clone()));
+                self.add(root, &format!("Open {} Camera", one.name), cmd, PLAIN);
+            }
+            many => {
+                let sub = CreatePopupMenu();
+                for d in many {
+                    self.add(sub, &d.name, Cmd::Do(TrayAction::OpenCamera(d.id.clone())), PLAIN);
+                }
+                insert(root, "Open Phone Camera", 0, sub, PLAIN);
+            }
+        }
+        if !s.camera_from.is_empty() {
+            let text = format!("Camera from {} is on", s.camera_from.join(", "));
             insert(root, &text, 0, std::ptr::null_mut(), GRAY);
         }
         fill_nearby(nearby);
@@ -659,6 +694,11 @@ mod tests {
         assert_eq!(s.tooltip(), "Intercourse\n2 devices connected");
         s.activity = Some("Receiving from Pixel: 40%".into());
         assert_eq!(s.tooltip(), "Intercourse\nReceiving from Pixel: 40%");
+        s.activity = None;
+        s.sound_to = Some("pixel".into());
+        s.camera_from = vec!["Pixel".into()];
+        assert_eq!(s.tooltip(), "Intercourse\n2 devices connected\nSound plays on Pixel\nCamera from Pixel");
+        assert_eq!(s.cameras().len(), 2, "both test devices are phones");
     }
 
     #[test]

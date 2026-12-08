@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 use ic_core::human_bytes;
-use ic_proto::ipc::{DeviceView, IpcReply, IpcRequest, NodeEvent, StatusInfo};
+use ic_proto::ipc::{CameraFeed, DeviceView, IpcReply, IpcRequest, NodeEvent, StatusInfo};
+use ic_proto::CameraOpts;
 
 use ic_app::ipc::Client;
 
@@ -328,6 +329,45 @@ pub async fn sound(ipc: &str, cmd: SoundCmd) -> Result<()> {
     Ok(())
 }
 
+/// Saves a device's camera as raw H.264 (VLC and ffplay open it) until Ctrl+C.
+pub async fn camera(ipc: &str, device: &str, out: &str) -> Result<()> {
+    use std::io::Write;
+    use tokio::io::AsyncWriteExt;
+    let c = Client::connect(ipc).await?;
+    let (mut feed, _control) = c.watch_camera(device, CameraOpts::default()).await?;
+    let mut file = tokio::fs::File::create(out).await?;
+    let (mut frames, mut bytes) = (0u64, 0u64);
+    loop {
+        tokio::select! {
+            f = feed.next() => match f? {
+                CameraFeed::Waiting => println!("Asking {device} for its camera (it may ask on the phone)..."),
+                CameraFeed::Started { width, height } => {
+                    println!("Receiving {width}x{height}, saving to {out}. Ctrl+C to stop.")
+                }
+                CameraFeed::Frame { data, .. } => {
+                    file.write_all(&data).await?;
+                    frames += 1;
+                    bytes += data.len() as u64;
+                    if frames % 30 == 0 {
+                        print!("\r  {frames} frames, {}   ", human_bytes(bytes));
+                        std::io::stdout().flush()?;
+                    }
+                }
+                CameraFeed::Stopped { message } => {
+                    println!();
+                    bail!(message)
+                }
+            },
+            _ = tokio::signal::ctrl_c() => {
+                file.flush().await?;
+                println!();
+                println!("Saved {frames} frames to {out}.");
+                return Ok(());
+            }
+        }
+    }
+}
+
 pub async fn watch(ipc: &str) -> Result<()> {
     let mut events = Client::connect(ipc).await?;
     events.watch().await?;
@@ -374,6 +414,14 @@ fn print_event(e: &NodeEvent) {
                 None => println!("{tag:<9} {message}"),
             }
         }
+        NodeEvent::CameraWanted { name, opts: Some(_), .. } => println!("camera    {name} wants this camera"),
+        NodeEvent::CameraWanted { .. } => {}
+        NodeEvent::Camera { device, live, sending } => println!(
+            "camera    {} {} {}",
+            if *sending { "to" } else { "from" },
+            short(device),
+            if *live { "started" } else { "stopped" }
+        ),
         NodeEvent::Sound(s) => match &s.sending_to {
             Some(id) => println!("sound     plays on {}", short(id)),
             None => println!("sound     plays here"),

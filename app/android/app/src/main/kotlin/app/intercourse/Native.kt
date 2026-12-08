@@ -1,5 +1,7 @@
 package app.intercourse
 
+import java.nio.ByteBuffer
+
 /** The Rust core (`libintercourse_android.so`). See core/crates/ic-platform-android. */
 object Native {
     init {
@@ -23,6 +25,16 @@ object Native {
 
     /** This phone's state as `DeviceState` JSON (earbuds, battery, lock). Null on success, else the error. */
     @JvmStatic external fun setState(json: String): String?
+
+    /** Whether this phone has a camera to offer the PCs. */
+    @JvmStatic external fun setCameraSource(on: Boolean)
+
+    /**
+     * One output buffer of the H.264 encoder (direct, as MediaCodec gives it), read in place.
+     * `flags` are MediaCodec's; `rotation` is degrees clockwise to show the picture upright.
+     * True means: make a keyframe now.
+     */
+    @JvmStatic external fun videoFrame(buffer: ByteBuffer, offset: Int, size: Int, ptsUs: Long, flags: Int, rotation: Int): Boolean
 
     @JvmStatic external fun stop()
 }
