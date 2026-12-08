@@ -1,0 +1,18 @@
+[package]
+name = "intercourse-core"
+description = "Intercourse background process and command line"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ic-proto.workspace = true
+ic-net.workspace = true
+ic-core.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "signal"] }
+
+[target.'cfg(windows)'.dependencies]
+ic-platform-windows.workspace = true

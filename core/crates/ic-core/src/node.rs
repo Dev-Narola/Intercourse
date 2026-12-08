@@ -1,0 +1,865 @@
+//! The running node.
+//!
+//! - Listens for QUIC on one UDP port. Paired devices connect with ALPN
+//!   `ic/1`; new devices pair with ALPN `ic-pair/1` (see `pairing.rs`).
+//! - Keeps one session per paired device that is online. The device with the
+//!   lower id is the preferred dialer; if both dial at once the connection it
+//!   opened wins and the other is closed.
+//! - Finds devices with the discovery beacon and remembers the last address of
+//!   each paired device, so reconnecting after sleep or a network change is
+//!   automatic.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use ic_net::discovery::{self, Beacon, Discovery};
+use ic_net::quic;
+use ic_net::util::fingerprint_from_hex;
+use ic_proto::framing::{read_frame, read_raw, write_frame};
+use ic_proto::ipc::{DeviceView, NodeEvent, PairPrompt, StatusInfo};
+use ic_proto::{
+    DeviceInfo, DeviceState, Hello, Msg, Permissions, Platform, ALPN_MAIN, ALPN_PAIR, DEFAULT_PORT,
+    PROTO_MAJOR, TLS_SERVER_NAME,
+};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::time::{timeout, MissedTickBehavior};
+use tracing::{debug, info, warn};
+
+use crate::config::Config;
+use crate::identity::{Identity, KeyProtector};
+use crate::trust::TrustStore;
+
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const BEACON_EVERY: Duration = Duration::from_secs(5);
+const DISCOVER_FOR: Duration = Duration::from_secs(60);
+const DISCOVERED_TTL: Duration = Duration::from_secs(30);
+const REPLY_EVERY: Duration = Duration::from_secs(3);
+const MAX_NAME_CHARS: usize = 64;
+
+/// QUIC application close codes.
+pub(crate) mod close {
+    use quinn::VarInt;
+    pub const NORMAL: VarInt = VarInt::from_u32(0);
+    pub const NOT_PAIRED: VarInt = VarInt::from_u32(1);
+    pub const DUPLICATE: VarInt = VarInt::from_u32(2);
+    pub const PROTOCOL: VarInt = VarInt::from_u32(3);
+    pub const UNPAIRED: VarInt = VarInt::from_u32(4);
+}
+
+pub struct NodeOptions {
+    pub data_dir: PathBuf,
+    pub config: Config,
+    /// Protects the device key on disk.
+    pub keys: Box<dyn KeyProtector>,
+    /// `0.0.0.0` normally; loopback in tests.
+    pub bind_ip: Ipv4Addr,
+}
+
+impl NodeOptions {
+    pub fn new(data_dir: PathBuf, config: Config, keys: Box<dyn KeyProtector>) -> Self {
+        Self { data_dir, config, keys, bind_ip: Ipv4Addr::UNSPECIFIED }
+    }
+}
+
+/// Cheap to clone; all clones are the same node.
+#[derive(Clone)]
+pub struct Node {
+    pub(crate) inner: Arc<Inner>,
+}
+
+pub(crate) struct Inner {
+    pub(crate) identity: Identity,
+    me: RwLock<DeviceInfo>,
+    data_dir: PathBuf,
+    config: Mutex<Config>,
+    pub(crate) endpoint: quinn::Endpoint,
+    port: u16,
+    // Lock order when holding more than one: trust → peers → pairs.
+    pub(crate) trust: Mutex<TrustStore>,
+    pub(crate) peers: Mutex<HashMap<String, Peer>>,
+    pub(crate) pairs: Mutex<HashMap<u64, PendingPair>>,
+    pub(crate) incoming_pairings: AtomicUsize,
+    events: broadcast::Sender<NodeEvent>,
+    discovery: Option<Discovery>,
+    discover_until: Mutex<Option<Instant>>,
+    shutdown: watch::Sender<bool>,
+}
+
+pub(crate) struct PendingPair {
+    pub(crate) prompt: PairPrompt,
+    pub(crate) decide: oneshot::Sender<bool>,
+}
+
+/// Everything we know about another device, paired or merely discovered.
+pub(crate) struct Peer {
+    pub(crate) info: DeviceInfo,
+    pub(crate) addr: Option<SocketAddr>,
+    last_seen: Option<Instant>,
+    last_reply: Option<Instant>,
+    session: Option<Session>,
+    state: Option<DeviceState>,
+    dialing: bool,
+    pub(crate) next_dial: Instant,
+    pub(crate) fails: u32,
+}
+
+impl Peer {
+    pub(crate) fn new(info: DeviceInfo) -> Self {
+        Self {
+            info,
+            addr: None,
+            last_seen: None,
+            last_reply: None,
+            session: None,
+            state: None,
+            dialing: false,
+            next_dial: Instant::now(),
+            fails: 0,
+        }
+    }
+
+    fn online(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.alive())
+    }
+}
+
+#[derive(Clone)]
+struct Session {
+    sid: usize,
+    conn: quinn::Connection,
+    tx: mpsc::Sender<Msg>,
+    dialer_is_me: bool,
+}
+
+impl Session {
+    fn alive(&self) -> bool {
+        self.conn.close_reason().is_none()
+    }
+}
+
+impl Node {
+    pub async fn start(opts: NodeOptions) -> Result<Node> {
+        let NodeOptions { data_dir, config, keys, bind_ip } = opts;
+        std::fs::create_dir_all(&data_dir)
+            .with_context(|| format!("creating data folder {}", data_dir.display()))?;
+        let identity = Identity::load_or_create(&data_dir, keys.as_ref())?;
+        let trust = TrustStore::load(&data_dir)?;
+
+        let server = quic::server_config(&identity.cert_der, &identity.key_pkcs8)?;
+        let endpoint = quinn::Endpoint::server(server, SocketAddr::from((bind_ip, config.port)))
+            .with_context(|| {
+                format!("could not open UDP port {} (is Intercourse already running?)", config.port)
+            })?;
+        let port = endpoint.local_addr()?.port();
+
+        let discovery = if config.discovery {
+            match Discovery::bind(bind_ip, config.beacon_port) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    warn!("discovery is off: could not open UDP port {}: {e}", config.beacon_port);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let me = DeviceInfo {
+            id: identity.id.clone(),
+            name: config.name.clone(),
+            platform: Platform::current(),
+            app_version: env!("CARGO_PKG_VERSION").into(),
+        };
+        info!(id = %me.id, port, "Intercourse started as \"{}\"", me.name);
+
+        let (events, _) = broadcast::channel(256);
+        let (shutdown, _) = watch::channel(false);
+        let node = Node {
+            inner: Arc::new(Inner {
+                identity,
+                me: RwLock::new(me),
+                data_dir,
+                config: Mutex::new(config),
+                endpoint,
+                port,
+                trust: Mutex::new(trust),
+                peers: Mutex::new(HashMap::new()),
+                pairs: Mutex::new(HashMap::new()),
+                incoming_pairings: AtomicUsize::new(0),
+                events,
+                discovery,
+                discover_until: Mutex::new(None),
+                shutdown,
+            }),
+        };
+        tokio::spawn(node.clone().accept_loop());
+        if node.inner.discovery.is_some() {
+            tokio::spawn(node.clone().discovery_loop());
+        }
+        tokio::spawn(node.clone().maintain_loop());
+        Ok(node)
+    }
+
+    // ----- public API -------------------------------------------------------
+
+    pub fn id(&self) -> String {
+        self.inner.identity.id.clone()
+    }
+
+    pub fn me(&self) -> DeviceInfo {
+        self.inner.me.read().unwrap().clone()
+    }
+
+    pub fn port(&self) -> u16 {
+        self.inner.port
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.inner.data_dir
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<NodeEvent> {
+        self.inner.events.subscribe()
+    }
+
+    pub fn status(&self) -> StatusInfo {
+        let (paired, online) = {
+            let trust = self.inner.trust.lock().unwrap();
+            let peers = self.inner.peers.lock().unwrap();
+            let online = trust.list().iter().filter(|d| peers.get(&d.id).is_some_and(|p| p.online())).count();
+            (trust.list().len(), online)
+        };
+        StatusInfo {
+            device: self.me(),
+            port: self.port(),
+            addrs: discovery::local_ipv4s().iter().map(|ip| ip.to_string()).collect(),
+            data_dir: self.inner.data_dir.display().to_string(),
+            paired: paired as u32,
+            online: online as u32,
+            pending_pairs: self.pending_pairs(),
+        }
+    }
+
+    pub fn pending_pairs(&self) -> Vec<PairPrompt> {
+        self.inner.pairs.lock().unwrap().values().map(|p| p.prompt.clone()).collect()
+    }
+
+    /// Paired devices first, then devices found nearby.
+    pub fn devices(&self) -> Vec<DeviceView> {
+        let trust = self.inner.trust.lock().unwrap();
+        let peers = self.inner.peers.lock().unwrap();
+        let mut out = Vec::new();
+        for d in trust.list() {
+            let p = peers.get(&d.id);
+            out.push(DeviceView {
+                info: p.map(|p| p.info.clone()).unwrap_or_else(|| d.info()),
+                paired: true,
+                online: p.is_some_and(|p| p.online()),
+                addr: p.and_then(|p| p.addr).map(|a| a.to_string()).or_else(|| d.last_addr.clone()),
+                perms: Some(d.perms.clone()),
+                state: p.and_then(|p| p.state.clone()),
+            });
+        }
+        let mut nearby: Vec<DeviceView> = peers
+            .values()
+            .filter(|p| trust.get(&p.info.id).is_none())
+            .map(|p| DeviceView {
+                info: p.info.clone(),
+                paired: false,
+                online: false,
+                addr: p.addr.map(|a| a.to_string()),
+                perms: None,
+                state: None,
+            })
+            .collect();
+        nearby.sort_by(|a, b| a.info.name.cmp(&b.info.name));
+        out.extend(nearby);
+        out
+    }
+
+    pub fn is_online(&self, id: &str) -> bool {
+        self.inner.peers.lock().unwrap().get(id).is_some_and(|p| p.online())
+    }
+
+    /// Ids of paired devices that are online now.
+    pub fn online_peers(&self) -> Vec<String> {
+        let peers = self.inner.peers.lock().unwrap();
+        peers.iter().filter(|(_, p)| p.online()).map(|(id, _)| id.clone()).collect()
+    }
+
+    pub fn permissions(&self, id: &str) -> Option<Permissions> {
+        self.inner.trust.lock().unwrap().get(id).map(|d| d.perms.clone())
+    }
+
+    /// Announce ourselves and ask everyone nearby to answer, for the next minute.
+    pub fn discover(&self) {
+        *self.inner.discover_until.lock().unwrap() = Some(Instant::now() + DISCOVER_FOR);
+        let node = self.clone();
+        tokio::spawn(async move {
+            if let Some(d) = &node.inner.discovery {
+                d.announce(&node.beacon(true)).await;
+            }
+        });
+    }
+
+    /// Starts pairing with a device found nearby (id prefix or name) or at
+    /// `ip[:port]`. Progress arrives as `PairPrompt` and `PairFinished` events.
+    pub async fn pair(&self, target: &str) -> Result<u64> {
+        let addr = self.resolve_addr(target)?;
+        let pair_id = self.new_pair_id();
+        let node = self.clone();
+        tokio::spawn(async move { node.run_pair_initiator(pair_id, addr).await });
+        Ok(pair_id)
+    }
+
+    /// The user's answer to a `PairPrompt`.
+    pub fn pair_decision(&self, pair_id: u64, accept: bool) -> Result<()> {
+        let p = self
+            .inner
+            .pairs
+            .lock()
+            .unwrap()
+            .remove(&pair_id)
+            .context("no pairing is waiting with that number")?;
+        let _ = p.decide.send(accept);
+        Ok(())
+    }
+
+    /// Removes a paired device on both sides (the other side is told if online).
+    pub async fn unpair(&self, device: &str) -> Result<()> {
+        let id = self.inner.trust.lock().unwrap().resolve(device)?.id.clone();
+        if let Ok(()) = self.send(&id, Msg::Unpair).await {
+            // Give the message a moment; the close code below also carries it.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        self.forget(&id);
+        Ok(())
+    }
+
+    pub fn rename(&self, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
+            bail!("the name must be 1-{MAX_NAME_CHARS} characters");
+        }
+        self.inner.me.write().unwrap().name = name.to_string();
+        {
+            let mut cfg = self.inner.config.lock().unwrap();
+            cfg.name = name.to_string();
+            cfg.save(&self.inner.data_dir)?;
+        }
+        let hello = Msg::Hello(Hello::new(self.me()));
+        let node = self.clone();
+        tokio::spawn(async move {
+            for id in node.online_peers() {
+                let _ = node.send(&id, hello.clone()).await;
+            }
+        });
+        Ok(())
+    }
+
+    pub fn set_permissions(&self, device: &str, perms: Permissions) -> Result<()> {
+        let mut trust = self.inner.trust.lock().unwrap();
+        let id = trust.resolve(device)?.id.clone();
+        trust.get_mut(&id).expect("just resolved").perms = perms;
+        trust.save()
+    }
+
+    /// Sends a control message to an online paired device.
+    pub async fn send(&self, id: &str, msg: Msg) -> Result<()> {
+        let tx = {
+            let peers = self.inner.peers.lock().unwrap();
+            peers.get(id).and_then(|p| p.session.as_ref().filter(|s| s.alive()).map(|s| s.tx.clone()))
+        }
+        .context("that device is offline")?;
+        tx.send(msg).await.map_err(|_| anyhow!("the connection just closed"))
+    }
+
+    pub async fn shutdown(&self) {
+        let _ = self.inner.shutdown.send(true);
+        self.inner.endpoint.close(close::NORMAL, b"bye");
+        let _ = timeout(Duration::from_secs(2), self.inner.endpoint.wait_idle()).await;
+    }
+
+    // ----- internals --------------------------------------------------------
+
+    pub(crate) fn emit(&self, event: NodeEvent) {
+        let _ = self.inner.events.send(event);
+    }
+
+    pub(crate) fn new_pair_id(&self) -> u64 {
+        // Short, easy to type on the command line; only needs to be unique
+        // among the few pairings waiting at once.
+        loop {
+            let id = 1000 + ic_net::util::random_u64() % 9000;
+            if !self.inner.pairs.lock().unwrap().contains_key(&id) {
+                return id;
+            }
+        }
+    }
+
+    fn beacon(&self, want_reply: bool) -> Beacon {
+        let me = self.me();
+        Beacon::new(me.id, me.name, me.platform, self.port(), want_reply)
+    }
+
+    fn resolve_addr(&self, target: &str) -> Result<SocketAddr> {
+        let t = target.trim();
+        if let Ok(a) = t.parse::<SocketAddr>() {
+            return Ok(a);
+        }
+        if let Ok(ip) = t.parse::<IpAddr>() {
+            return Ok(SocketAddr::new(ip, DEFAULT_PORT));
+        }
+        let q = t.to_lowercase();
+        let peers = self.inner.peers.lock().unwrap();
+        let hits: Vec<SocketAddr> = peers
+            .values()
+            .filter(|p| p.info.id.starts_with(&q) || p.info.name.to_lowercase() == q)
+            .filter_map(|p| p.addr)
+            .collect();
+        match hits.len() {
+            1 => Ok(hits[0]),
+            0 => bail!("no device called \"{target}\" was found nearby; try its IP address instead"),
+            _ => bail!("\"{target}\" matches more than one device; use its id"),
+        }
+    }
+
+    /// Removes a device from the paired list and drops its session.
+    pub(crate) fn forget(&self, id: &str) {
+        let removed = {
+            let mut trust = self.inner.trust.lock().unwrap();
+            let removed = trust.remove(id);
+            if removed.is_some() {
+                if let Err(e) = trust.save() {
+                    warn!("could not save paired devices: {e:#}");
+                }
+            }
+            removed
+        };
+        let session = self.inner.peers.lock().unwrap().remove(id).and_then(|p| p.session);
+        if let Some(s) = session {
+            s.conn.close(close::UNPAIRED, b"unpaired");
+        }
+        if let Some(d) = removed {
+            info!("unpaired {}", d.name);
+            self.emit(NodeEvent::Unpaired { id: d.id, name: d.name });
+        }
+    }
+
+    async fn accept_loop(self) {
+        while let Some(incoming) = self.inner.endpoint.accept().await {
+            let node = self.clone();
+            tokio::spawn(async move {
+                let remote = incoming.remote_address();
+                let conn = match incoming.accept() {
+                    Ok(connecting) => match timeout(HANDSHAKE_TIMEOUT, connecting).await {
+                        Ok(Ok(c)) => c,
+                        Ok(Err(e)) => return debug!(%remote, "handshake failed: {e}"),
+                        Err(_) => return debug!(%remote, "handshake timed out"),
+                    },
+                    Err(e) => return debug!(%remote, "refused: {e}"),
+                };
+                let alpn = quic::negotiated_alpn(&conn);
+                let res = match (alpn.as_deref(), quic::peer_fingerprint(&conn)) {
+                    (Some(a), Some(fp)) if a == ALPN_MAIN => node.accept_session(conn, fp).await,
+                    (Some(a), Some(fp)) if a == ALPN_PAIR => node.accept_pairing(conn, fp).await,
+                    _ => {
+                        conn.close(close::PROTOCOL, b"unsupported");
+                        Ok(())
+                    }
+                };
+                if let Err(e) = res {
+                    debug!(%remote, "incoming connection ended: {e:#}");
+                }
+            });
+        }
+    }
+
+    async fn accept_session(&self, conn: quinn::Connection, fp: [u8; 32]) -> Result<()> {
+        let paired = self.inner.trust.lock().unwrap().by_fingerprint(&fp).cloned();
+        let Some(paired) = paired else {
+            conn.close(close::NOT_PAIRED, b"not paired");
+            bail!("refused a device that isn't paired");
+        };
+        let (mut send, mut recv) =
+            timeout(HANDSHAKE_TIMEOUT, conn.accept_bi()).await.map_err(|_| anyhow!("no hello"))??;
+        let first: Msg =
+            timeout(HANDSHAKE_TIMEOUT, read_frame(&mut recv)).await.map_err(|_| anyhow!("no hello"))??;
+        let Msg::Hello(hello) = first else { bail!("expected Hello") };
+        self.check_hello(&hello, &paired.id, &conn)?;
+        write_frame(&mut send, &Msg::Hello(Hello::new(self.me()))).await?;
+        self.register_session(conn, send, recv, hello.device, false);
+        Ok(())
+    }
+
+    async fn dial(&self, id: &str, addr: SocketAddr) -> Result<()> {
+        let fp = {
+            let trust = self.inner.trust.lock().unwrap();
+            fingerprint_from_hex(&trust.get(id).context("not paired")?.fingerprint)?
+        };
+        let me = &self.inner.identity;
+        let cfg = quic::client_config(&me.cert_der, &me.key_pkcs8, Some(fp), ALPN_MAIN)?;
+        let conn = timeout(HANDSHAKE_TIMEOUT, self.inner.endpoint.connect_with(cfg, addr, TLS_SERVER_NAME)?)
+            .await
+            .map_err(|_| anyhow!("no answer from {addr}"))??;
+        let (mut send, mut recv) = conn.open_bi().await?;
+        write_frame(&mut send, &Msg::Hello(Hello::new(self.me()))).await?;
+        let reply: Msg =
+            timeout(HANDSHAKE_TIMEOUT, read_frame(&mut recv)).await.map_err(|_| anyhow!("no hello"))??;
+        let Msg::Hello(hello) = reply else { bail!("expected Hello") };
+        self.check_hello(&hello, id, &conn)?;
+        self.register_session(conn, send, recv, hello.device, true);
+        Ok(())
+    }
+
+    fn check_hello(&self, hello: &Hello, expected_id: &str, conn: &quinn::Connection) -> Result<()> {
+        if hello.proto_major != PROTO_MAJOR {
+            conn.close(close::PROTOCOL, b"version");
+            bail!(
+                "{} runs protocol v{}, this device v{}: update Intercourse on both",
+                hello.device.name,
+                hello.proto_major,
+                PROTO_MAJOR
+            );
+        }
+        if hello.device.id != expected_id {
+            conn.close(close::PROTOCOL, b"identity");
+            bail!("device identity mismatch");
+        }
+        Ok(())
+    }
+
+    fn register_session(
+        &self,
+        conn: quinn::Connection,
+        send: quinn::SendStream,
+        recv: quinn::RecvStream,
+        info: DeviceInfo,
+        dialer_is_me: bool,
+    ) {
+        let id = info.id.clone();
+        let lower_dials = self.inner.identity.id < id; // true: I am the preferred dialer
+        let preferred = dialer_is_me == lower_dials;
+        let sid = conn.stable_id();
+        let addr = conn.remote_address();
+        let (tx, rx) = mpsc::channel::<Msg>(64);
+
+        let was_online = {
+            let mut peers = self.inner.peers.lock().unwrap();
+            let p = peers.entry(id.clone()).or_insert_with(|| Peer::new(info.clone()));
+            let was_online = p.online();
+            if let Some(old) = p.session.as_ref().filter(|s| s.alive()) {
+                let old_preferred = old.dialer_is_me == lower_dials;
+                if old_preferred && !preferred {
+                    conn.close(close::DUPLICATE, b"duplicate");
+                    return;
+                }
+                old.conn.close(close::DUPLICATE, b"replaced");
+            }
+            p.info = info.clone();
+            p.addr = Some(addr);
+            p.fails = 0;
+            p.session = Some(Session { sid, conn: conn.clone(), tx, dialer_is_me });
+            was_online
+        };
+        {
+            let mut trust = self.inner.trust.lock().unwrap();
+            if let Some(d) = trust.get_mut(&id) {
+                d.name = info.name.clone();
+                d.platform = info.platform;
+                d.last_addr = Some(addr.to_string());
+                if let Err(e) = trust.save() {
+                    warn!("could not save paired devices: {e:#}");
+                }
+            }
+        }
+        tokio::spawn(write_loop(send, rx));
+        tokio::spawn(self.clone().read_loop(id.clone(), sid, recv, conn));
+        if !was_online {
+            info!("{} is online ({addr})", info.name);
+            self.emit(NodeEvent::DeviceOnline { id, name: info.name });
+        }
+    }
+
+    async fn read_loop(self, id: String, sid: usize, mut recv: quinn::RecvStream, conn: quinn::Connection) {
+        loop {
+            let raw = match read_raw(&mut recv).await {
+                Ok(r) => r,
+                Err(e) => {
+                    debug!(peer = %id, "control stream ended: {e:#}");
+                    break;
+                }
+            };
+            match ic_proto::decode::<Msg>(&raw) {
+                Ok(Msg::Unpair) => {
+                    self.forget(&id);
+                    return;
+                }
+                Ok(msg) => self.handle_msg(&id, msg).await,
+                Err(_) => debug!(peer = %id, "skipping a message this version doesn't know"),
+            }
+        }
+        let unpaired = matches!(
+            conn.close_reason(),
+            Some(quinn::ConnectionError::ApplicationClosed(ref c)) if c.error_code == close::UNPAIRED
+        );
+        if unpaired {
+            self.forget(&id);
+            return;
+        }
+        conn.close(close::NORMAL, b"");
+        self.on_session_closed(&id, sid);
+    }
+
+    async fn handle_msg(&self, id: &str, msg: Msg) {
+        match msg {
+            Msg::Ping => {
+                let _ = self.send(id, Msg::Pong).await;
+            }
+            Msg::Pong => {}
+            Msg::Hello(h) if h.device.id == id => self.update_peer_info(h.device),
+            Msg::Hello(_) => {}
+            Msg::State(state) => {
+                if let Some(p) = self.inner.peers.lock().unwrap().get_mut(id) {
+                    p.state = Some(state.clone());
+                }
+                self.emit(NodeEvent::DeviceState { id: id.to_string(), state });
+            }
+            Msg::Unpair => self.forget(id),
+            other => debug!(peer = %id, "not handled yet: {other:?}"),
+        }
+    }
+
+    fn update_peer_info(&self, info: DeviceInfo) {
+        let mut trust = self.inner.trust.lock().unwrap();
+        if let Some(d) = trust.get_mut(&info.id) {
+            if d.name != info.name {
+                d.name = info.name.clone();
+                if let Err(e) = trust.save() {
+                    warn!("could not save paired devices: {e:#}");
+                }
+            }
+        }
+        if let Some(p) = self.inner.peers.lock().unwrap().get_mut(&info.id) {
+            p.info = info;
+        }
+    }
+
+    fn on_session_closed(&self, id: &str, sid: usize) {
+        let me_lower = self.inner.identity.id.as_str() < id;
+        let name = {
+            let mut peers = self.inner.peers.lock().unwrap();
+            match peers.get_mut(id) {
+                Some(p) if p.session.as_ref().is_some_and(|s| s.sid == sid) => {
+                    p.session = None;
+                    p.state = None;
+                    p.next_dial = Instant::now() + Duration::from_secs(if me_lower { 1 } else { 4 });
+                    Some(p.info.name.clone())
+                }
+                _ => None,
+            }
+        };
+        if let Some(name) = name {
+            info!("{name} went offline");
+            self.emit(NodeEvent::DeviceOffline { id: id.to_string(), name });
+        }
+    }
+
+    /// Paired devices that are offline, have an address and are due a retry.
+    fn take_dial_candidates(&self, now: Instant) -> Vec<(String, SocketAddr)> {
+        let trust = self.inner.trust.lock().unwrap();
+        let mut peers = self.inner.peers.lock().unwrap();
+        let mut out = Vec::new();
+        for d in trust.list() {
+            let p = peers.entry(d.id.clone()).or_insert_with(|| {
+                let mut p = Peer::new(d.info());
+                p.addr = d.last_addr.as_deref().and_then(|a| a.parse().ok());
+                p
+            });
+            if p.online() || p.dialing || now < p.next_dial {
+                continue;
+            }
+            if let Some(addr) = p.addr {
+                p.dialing = true;
+                out.push((d.id.clone(), addr));
+            }
+        }
+        out
+    }
+
+    /// Dial a paired device now unless already online or dialing.
+    pub(crate) fn dial_now(&self, id: &str) {
+        let addr = {
+            let mut peers = self.inner.peers.lock().unwrap();
+            match peers.get_mut(id) {
+                Some(p) if !p.online() && !p.dialing && p.addr.is_some() => {
+                    p.dialing = true;
+                    p.addr
+                }
+                _ => None,
+            }
+        };
+        if let Some(addr) = addr {
+            self.spawn_dial(id.to_string(), addr);
+        }
+    }
+
+    fn spawn_dial(&self, id: String, addr: SocketAddr) {
+        let node = self.clone();
+        tokio::spawn(async move {
+            let res = node.dial(&id, addr).await;
+            let mut peers = node.inner.peers.lock().unwrap();
+            if let Some(p) = peers.get_mut(&id) {
+                p.dialing = false;
+                if let Err(e) = res {
+                    p.fails = (p.fails + 1).min(5);
+                    let secs = (3u64 << p.fails).min(60);
+                    p.next_dial = Instant::now() + Duration::from_secs(secs);
+                    debug!(peer = %id, %addr, "connect failed, retry in {secs}s: {e:#}");
+                }
+            }
+        });
+    }
+
+    async fn maintain_loop(self) {
+        let mut shutdown = self.inner.shutdown.subscribe();
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut last_announce = Instant::now(); // discovery_loop announces at start
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = shutdown.changed() => return,
+            }
+            let now = Instant::now();
+            for (id, addr) in self.take_dial_candidates(now) {
+                self.spawn_dial(id, addr);
+            }
+            if let Some(d) = &self.inner.discovery {
+                if now.duration_since(last_announce) >= BEACON_EVERY && self.wants_beacon(now) {
+                    d.announce(&self.beacon(true)).await;
+                    last_announce = now;
+                }
+            }
+            self.expire_discovered(now);
+        }
+    }
+
+    fn wants_beacon(&self, now: Instant) -> bool {
+        if self.inner.discover_until.lock().unwrap().is_some_and(|t| now < t) {
+            return true;
+        }
+        let trust = self.inner.trust.lock().unwrap();
+        if trust.is_empty() {
+            return true;
+        }
+        let peers = self.inner.peers.lock().unwrap();
+        trust.list().iter().any(|d| !peers.get(&d.id).is_some_and(|p| p.online()))
+    }
+
+    fn expire_discovered(&self, now: Instant) {
+        let lost: Vec<String> = {
+            let trust = self.inner.trust.lock().unwrap();
+            let mut peers = self.inner.peers.lock().unwrap();
+            let lost: Vec<String> = peers
+                .iter()
+                .filter(|(id, p)| {
+                    trust.get(id).is_none()
+                        && !p.online()
+                        && p.last_seen.is_none_or(|t| now.duration_since(t) > DISCOVERED_TTL)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in &lost {
+                peers.remove(id);
+            }
+            lost
+        };
+        for id in lost {
+            self.emit(NodeEvent::DeviceLost { id });
+        }
+    }
+
+    async fn discovery_loop(self) {
+        let Some(disc) = self.inner.discovery.as_ref() else { return };
+        let mut shutdown = self.inner.shutdown.subscribe();
+        disc.announce(&self.beacon(true)).await;
+        loop {
+            let (b, from) = tokio::select! {
+                r = disc.recv() => match r {
+                    Ok(v) => v,
+                    Err(e) => return warn!("discovery stopped: {e}"),
+                },
+                _ = shutdown.changed() => return,
+            };
+            if b.id == self.inner.identity.id || b.proto_major != PROTO_MAJOR {
+                continue;
+            }
+            let quic_addr = SocketAddr::new(from.ip(), b.port);
+            if self.on_beacon(&b, quic_addr) {
+                disc.send_to(&self.beacon(false), from).await;
+            }
+        }
+    }
+
+    /// Records a beacon. Returns whether to answer it.
+    fn on_beacon(&self, b: &Beacon, addr: SocketAddr) -> bool {
+        let now = Instant::now();
+        let paired = self.inner.trust.lock().unwrap().get(&b.id).is_some();
+        let me_lower = self.inner.identity.id < b.id;
+        let (found, reply) = {
+            let mut peers = self.inner.peers.lock().unwrap();
+            let is_new = !peers.contains_key(&b.id);
+            let p = peers.entry(b.id.clone()).or_insert_with(|| {
+                Peer::new(DeviceInfo {
+                    id: b.id.clone(),
+                    name: b.name.clone(),
+                    platform: b.platform,
+                    app_version: String::new(),
+                })
+            });
+            p.info.name = b.name.clone();
+            p.info.platform = b.platform;
+            let moved = p.addr != Some(addr);
+            p.addr = Some(addr);
+            p.last_seen = Some(now);
+            if paired && !p.online() && (moved || p.fails > 0) {
+                p.fails = 0;
+                p.next_dial = if me_lower { now } else { now + Duration::from_secs(3) };
+            }
+            let reply = b.want_reply && p.last_reply.is_none_or(|t| now.duration_since(t) >= REPLY_EVERY);
+            if reply {
+                p.last_reply = Some(now);
+            }
+            let found = (is_new && !paired).then(|| DeviceView {
+                info: p.info.clone(),
+                paired: false,
+                online: false,
+                addr: Some(addr.to_string()),
+                perms: None,
+                state: None,
+            });
+            (found, reply)
+        };
+        if let Some(v) = found {
+            debug!("found {} at {addr}", v.info.name);
+            self.emit(NodeEvent::DeviceFound(v));
+        }
+        reply
+    }
+}
+
+async fn write_loop(mut send: quinn::SendStream, mut rx: mpsc::Receiver<Msg>) {
+    while let Some(msg) = rx.recv().await {
+        if let Err(e) = write_frame(&mut send, &msg).await {
+            debug!("control write failed: {e:#}");
+            break;
+        }
+    }
+    let _ = send.finish();
+}

@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ic-proto",
+    "crates/ic-net",
+    "crates/ic-core",
+    "crates/ic-platform-windows",
+    "bins/intercourse-core",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace.dependencies]
+ic-proto = { path = "crates/ic-proto" }
+ic-net = { path = "crates/ic-net" }
+ic-core = { path = "crates/ic-core" }
+ic-platform-windows = { path = "crates/ic-platform-windows" }
+
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+tokio = { version = "1", default-features = false }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "ansi"] }
+toml = "0.8"
+
+# QUIC + TLS 1.3 with the `ring` backend only (aws-lc-rs needs cmake/nasm).
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
+ring = "0.17"
+
+socket2 = "0.6"
+if-addrs = "0.13"
+windows-sys = "0.61"
+
+[profile.dev]
+# Smaller debug info keeps links fast and within RAM on the 4 GB dev machine.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "debuginfo"

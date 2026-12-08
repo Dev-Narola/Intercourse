@@ -11,7 +11,7 @@ Connect all your own devices — Windows, Linux and Android — into one persona
 
 No root, no cloud, no accounts. Everything stays on your network, encrypted, between devices you paired yourself. Built to use very little memory.
 
-> **Status:** early development. See [docs/](docs/README.md) for the PRD, architecture, UI/UX design and a one-page user guide.
+> **Status:** early development. Working today: device identity, discovery, pairing with a 6-digit code, and an encrypted always-on link between paired devices (desktop command line). See [docs/](docs/README.md) for the PRD, architecture, UI/UX design and a one-page user guide.
 
 ## Repository layout
 
@@ -29,5 +29,18 @@ powershell -ExecutionPolicy Bypass -File tools\windows\install-core-tools.ps1   
 . .\tools\windows\dev-env.ps1                                                  # every new shell
 cd core
 cargo test
-cargo run -p intercourse-core
+cargo run -p intercourse-core          # starts the background core (Windows asks once to allow it on your network)
 ```
+
+## Try it (two Windows PCs on the same Wi-Fi)
+
+On each PC, start the core, then in a second terminal:
+
+```powershell
+intercourse-core discover              # lists devices it can see
+intercourse-core pair <name or IP>     # on one PC; compare the 6-digit code
+intercourse-core accept                # on the other PC, if the codes match
+intercourse-core devices               # both now show "online"
+```
+
+Other commands: `status`, `watch`, `unpair <device>`, `rename <name>`, `help`.

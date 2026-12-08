@@ -1,0 +1,12 @@
+//! The Intercourse node: one running device. Owns the identity, the list of
+//! paired devices and their permissions, pairing, discovery and the secure
+//! session to every online paired device.
+
+pub mod config;
+pub mod identity;
+pub mod node;
+mod pairing;
+pub mod trust;
+
+pub use ic_proto as proto;
+pub use node::{Node, NodeOptions};
