@@ -1,0 +1,10 @@
+[package]
+name = "ic-clipboard"
+description = "Intercourse clipboard sync rules (latest text only) and the platform backend trait"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ic-proto.workspace = true
+anyhow.workspace = true

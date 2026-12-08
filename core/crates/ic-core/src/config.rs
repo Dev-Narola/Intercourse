@@ -20,11 +20,19 @@ pub struct Config {
     pub beacon_port: u16,
     /// Announce and look for devices on the local network.
     pub discovery: bool,
+    /// Share copied text with paired devices (each device can also be switched off).
+    pub clipboard: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { name: default_device_name(), port: DEFAULT_PORT, beacon_port: BEACON_PORT, discovery: true }
+        Self {
+            name: default_device_name(),
+            port: DEFAULT_PORT,
+            beacon_port: BEACON_PORT,
+            discovery: true,
+            clipboard: true,
+        }
     }
 }
 

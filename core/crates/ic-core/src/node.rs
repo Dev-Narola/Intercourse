@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
+use ic_clipboard::{ClipSync, ClipboardBackend};
 use ic_net::discovery::{self, Beacon, Discovery};
 use ic_net::quic;
 use ic_net::util::fingerprint_from_hex;
@@ -88,6 +89,8 @@ pub(crate) struct Inner {
     discovery: Option<Discovery>,
     discover_until: Mutex<Option<Instant>>,
     shutdown: watch::Sender<bool>,
+    clip: Mutex<ClipSync>,
+    clip_backend: RwLock<Option<Arc<dyn ClipboardBackend>>>,
 }
 
 pub(crate) struct PendingPair {
@@ -194,6 +197,8 @@ impl Node {
                 events,
                 discovery,
                 discover_until: Mutex::new(None),
+                clip: Mutex::new(ClipSync::new()),
+                clip_backend: RwLock::new(None),
                 shutdown,
             }),
         };
@@ -242,6 +247,7 @@ impl Node {
             paired: paired as u32,
             online: online as u32,
             pending_pairs: self.pending_pairs(),
+            clipboard: self.clipboard_sync_enabled(),
         }
     }
 
@@ -290,6 +296,67 @@ impl Node {
     pub fn online_peers(&self) -> Vec<String> {
         let peers = self.inner.peers.lock().unwrap();
         peers.iter().filter(|(_, p)| p.online()).map(|(id, _)| id.clone()).collect()
+    }
+
+    // ----- clipboard (latest text only) --------------------------------------
+
+    /// Where text from other devices is written. Without one, received text is dropped.
+    pub fn set_clipboard_backend(&self, backend: Arc<dyn ClipboardBackend>) {
+        *self.inner.clip_backend.write().unwrap() = Some(backend);
+    }
+
+    pub fn clipboard_sync_enabled(&self) -> bool {
+        self.inner.config.lock().unwrap().clipboard
+    }
+
+    pub fn set_clipboard_sync(&self, on: bool) -> Result<()> {
+        let mut cfg = self.inner.config.lock().unwrap();
+        cfg.clipboard = on;
+        cfg.save(&self.inner.data_dir)
+    }
+
+    /// The user copied text on this device (`\n` line endings). Sends it to
+    /// every online paired device allowed to share the clipboard.
+    pub async fn local_clipboard_changed(&self, text: String) {
+        if !self.clipboard_sync_enabled() {
+            return;
+        }
+        let Some(clip) = self.inner.clip.lock().unwrap().local_copy(&text, ic_net::util::now_ms()) else {
+            return;
+        };
+        let targets: Vec<String> = {
+            let trust = self.inner.trust.lock().unwrap();
+            let peers = self.inner.peers.lock().unwrap();
+            trust
+                .list()
+                .iter()
+                .filter(|d| d.perms.clipboard && peers.get(&d.id).is_some_and(|p| p.online()))
+                .map(|d| d.id.clone())
+                .collect()
+        };
+        debug!("sending {} copied characters to {} device(s)", clip.text.chars().count(), targets.len());
+        for id in targets {
+            if let Err(e) = self.send(&id, Msg::Clip(clip.clone())).await {
+                debug!(peer = %id, "clipboard not sent: {e:#}");
+            }
+        }
+    }
+
+    fn on_remote_clip(&self, id: &str, clip: ic_proto::ClipText) {
+        let allowed = self.clipboard_sync_enabled() && self.permissions(id).is_some_and(|p| p.clipboard);
+        if !allowed {
+            return;
+        }
+        let Some(text) = self.inner.clip.lock().unwrap().remote(&clip) else { return };
+        let backend = self.inner.clip_backend.read().unwrap().clone();
+        if let Some(b) = backend {
+            if let Err(e) = b.set_text(&text) {
+                warn!("could not update the clipboard: {e:#}");
+                return;
+            }
+        }
+        let from = self.inner.peers.lock().unwrap().get(id).map(|p| p.info.name.clone()).unwrap_or_default();
+        self.emit(NodeEvent::ClipReceived { from, chars: text.chars().count() as u32 });
     }
 
     pub fn permissions(&self, id: &str) -> Option<Permissions> {
@@ -631,6 +698,7 @@ impl Node {
                 self.emit(NodeEvent::DeviceState { id: id.to_string(), state });
             }
             Msg::Unpair => self.forget(id),
+            Msg::Clip(clip) => self.on_remote_clip(id, clip),
             other => debug!(peer = %id, "not handled yet: {other:?}"),
         }
     }

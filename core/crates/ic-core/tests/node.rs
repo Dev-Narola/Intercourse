@@ -17,7 +17,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 async fn start(name: &str, dir: PathBuf) -> Node {
-    let config = Config { name: name.into(), port: 0, beacon_port: 0, discovery: false };
+    let config = Config { name: name.into(), port: 0, beacon_port: 0, discovery: false, clipboard: true };
     let opts = NodeOptions { data_dir: dir, config, keys: Box::new(PlainKeys), bind_ip: Ipv4Addr::LOCALHOST };
     Node::start(opts).await.expect("node starts")
 }
@@ -141,6 +141,63 @@ async fn reconnects_after_restart() {
     online(&mut ea, &b_id).await;
     // A marks B online on accept; B2 does so a moment later, once A's hello arrives.
     eventually("B2 sees A online", || b2.is_online(&a.id())).await;
+}
+
+/// Records what would be written to the system clipboard.
+#[derive(Default)]
+struct FakeClipboard(std::sync::Mutex<Vec<String>>);
+
+impl ic_clipboard::ClipboardBackend for FakeClipboard {
+    fn set_text(&self, text: &str) -> anyhow::Result<()> {
+        self.0.lock().unwrap().push(text.to_string());
+        Ok(())
+    }
+}
+
+impl FakeClipboard {
+    fn writes(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clipboard_latest_text_only() {
+    use std::sync::Arc;
+    let a = node("A").await;
+    let b = node("B").await;
+    let c = node("C").await;
+    pair(&a, &b).await;
+    pair(&a, &c).await;
+    eventually("B and C see A", || b.is_online(&a.id()) && c.is_online(&a.id())).await;
+    let (ca, cb, cc) = (
+        Arc::new(FakeClipboard::default()),
+        Arc::new(FakeClipboard::default()),
+        Arc::new(FakeClipboard::default()),
+    );
+    a.set_clipboard_backend(ca.clone());
+    b.set_clipboard_backend(cb.clone());
+    c.set_clipboard_backend(cc.clone());
+
+    let mut eb = b.subscribe();
+    a.local_clipboard_changed("hello from A".into()).await;
+    next(&mut eb, "clip received", |e| matches!(e, NodeEvent::ClipReceived { chars: 12, .. })).await;
+    eventually("C got it too", || cc.writes() == ["hello from A"]).await;
+    assert_eq!(cb.writes(), ["hello from A"]);
+
+    // B's OS reports the change B just made: that must not bounce back to A.
+    b.local_clipboard_changed("hello from A".into()).await;
+    // A copy on B reaches A (B and C aren't paired with each other).
+    b.local_clipboard_changed("reply from B".into()).await;
+    eventually("A got B's copy", || ca.writes() == ["reply from B"]).await;
+
+    // Switch clipboard off for C on A: A stops sending to C.
+    let mut perms = a.permissions(&c.id()).unwrap();
+    perms.clipboard = false;
+    a.set_permissions(&c.id(), perms).unwrap();
+    a.local_clipboard_changed("only for B".into()).await;
+    eventually("B got the new text", || cb.writes().len() == 2).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(cc.writes(), ["hello from A"], "C no longer receives");
 }
 
 async fn eventually(what: &str, cond: impl Fn() -> bool) {

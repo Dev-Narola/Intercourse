@@ -27,6 +27,7 @@ Commands:
   reject [number]      Decline a pairing
   unpair <device>      Remove a paired device
   rename <name>        Change this device's name
+  clipboard on|off     Share copied text with paired devices
   watch                Print what happens, live
 
 Options (for `run`):
@@ -62,6 +63,7 @@ enum Command {
     Decide(Option<u64>, bool),
     Unpair(String),
     Rename(String),
+    Clipboard(bool),
     Watch,
     Help,
     Version,
@@ -104,6 +106,11 @@ fn parse(args: Vec<String>) -> Result<(Opts, Command)> {
         Some("reject") | Some("decline") => Command::Decide(number(1)?, false),
         Some("unpair") | Some("remove") => Command::Unpair(arg(1, "device")?),
         Some("rename") => Command::Rename(words[1..].join(" ")),
+        Some("clipboard") => match words.get(1).map(String::as_str) {
+            Some("on") => Command::Clipboard(true),
+            Some("off") => Command::Clipboard(false),
+            _ => bail!("use: clipboard on | clipboard off"),
+        },
         Some("watch") => Command::Watch,
         Some("help") => Command::Help,
         Some(other) => bail!("unknown command \"{other}\""),
@@ -135,6 +142,7 @@ fn main() {
             Command::Decide(id, accept) => cli::decide(&ipc, id, accept).await,
             Command::Unpair(device) => cli::unpair(&ipc, &device).await,
             Command::Rename(name) => cli::rename(&ipc, &name).await,
+            Command::Clipboard(on) => cli::clipboard(&ipc, on).await,
             Command::Watch => cli::watch(&ipc).await,
             Command::Help => {
                 print!("{USAGE}");
@@ -160,6 +168,24 @@ fn keys() -> Box<dyn KeyProtector> {
     #[cfg(not(windows))]
     {
         Box::new(ic_core::identity::PlainKeys)
+    }
+}
+
+/// Copies on this PC go to paired devices; their copies land here.
+#[cfg(windows)]
+fn start_clipboard(node: &Node) {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    match ic_platform_windows::WindowsClipboard::start(tx) {
+        Ok(cb) => {
+            node.set_clipboard_backend(std::sync::Arc::new(cb));
+            let node = node.clone();
+            tokio::spawn(async move {
+                while let Some(text) = rx.recv().await {
+                    node.local_clipboard_changed(text).await;
+                }
+            });
+        }
+        Err(e) => tracing::warn!("clipboard sync is unavailable: {e:#}"),
     }
 }
 
@@ -199,6 +225,8 @@ async fn run(opts: Opts, ipc_name: &str) -> Result<()> {
         node_opts.bind_ip = ip;
     }
     let node = Node::start(node_opts).await?;
+    #[cfg(windows)]
+    start_clipboard(&node);
     tokio::spawn(listener.serve(node.clone()));
 
     let s = node.status();

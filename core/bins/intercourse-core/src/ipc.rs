@@ -204,6 +204,10 @@ async fn dispatch(node: &Node, req: IpcRequest) -> IpcReply {
                 IpcReply::Ok
             }
             IpcRequest::Watch => IpcReply::Ok, // handled in `handle`
+            IpcRequest::SetClipboardSync { on } => {
+                node.set_clipboard_sync(on)?;
+                IpcReply::Ok
+            }
         })
     }
     .await;

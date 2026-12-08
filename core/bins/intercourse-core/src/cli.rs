@@ -33,6 +33,7 @@ pub async fn status(ipc: &str) -> Result<()> {
     let addrs = if s.addrs.is_empty() { "no network".to_string() } else { s.addrs.join(", ") };
     println!("  address   {addrs}  (UDP {})", s.port);
     println!("  devices   {} paired, {} online", s.paired, s.online);
+    println!("  clipboard {}", if s.clipboard { "shared" } else { "not shared" });
     println!("  data      {}", s.data_dir);
     for p in &s.pending_pairs {
         println!(
@@ -201,6 +202,13 @@ pub async fn rename(ipc: &str, name: &str) -> Result<()> {
     let mut c = Client::connect(ipc).await?;
     c.call(&IpcRequest::Rename { name: name.to_string() }).await?;
     println!("This device is now called \"{name}\".");
+    Ok(())
+}
+
+pub async fn clipboard(ipc: &str, on: bool) -> Result<()> {
+    let mut c = Client::connect(ipc).await?;
+    c.call(&IpcRequest::SetClipboardSync { on }).await?;
+    println!("Clipboard sharing is {}.", if on { "on" } else { "off" });
     Ok(())
 }
 

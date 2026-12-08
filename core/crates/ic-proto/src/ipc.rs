@@ -39,6 +39,7 @@ pub struct StatusInfo {
     pub paired: u32,
     pub online: u32,
     pub pending_pairs: Vec<PairPrompt>,
+    pub clipboard: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -80,6 +81,10 @@ pub enum IpcRequest {
     },
     /// Turn this connection into a stream of `IpcReply::Event`.
     Watch,
+    /// Clipboard sharing on/off for this device as a whole.
+    SetClipboardSync {
+        on: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
