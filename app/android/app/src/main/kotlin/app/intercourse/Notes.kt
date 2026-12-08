@@ -1,0 +1,148 @@
+package app.intercourse
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.graphics.drawable.Icon
+import android.net.Uri
+import android.os.Build
+import android.webkit.MimeTypeMap
+import org.json.JSONObject
+
+/** Notifications: the ongoing status, pairing and file requests, received files. */
+object Notes {
+    private const val CH_STATUS = "status"
+    private const val CH_ASK = "requests"
+    private const val CH_FILES = "files"
+    const val ID_STATUS = 1
+    private const val ACCENT = 0xFF007AFF.toInt()
+
+    fun pairId(pairId: Long) = 100_000 + (pairId % 100_000).toInt()
+    fun offerId(transferId: Long) = 200_000 + (transferId % 100_000).toInt()
+    fun doneId(transferId: Long) = 300_000 + (transferId % 100_000).toInt()
+
+    private fun nm(ctx: Context) = ctx.getSystemService(NotificationManager::class.java)
+
+    fun channels(ctx: Context) {
+        nm(ctx).createNotificationChannels(
+            listOf(
+                NotificationChannel(CH_STATUS, "Connection", NotificationManager.IMPORTANCE_LOW).apply {
+                    description = "Shows that Intercourse is on and which devices are connected."
+                    setShowBadge(false)
+                },
+                NotificationChannel(CH_ASK, "Pairing and file requests", NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = "Another device wants to pair or send files."
+                },
+                NotificationChannel(CH_FILES, "Received files", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                    description = "Files that arrived from your other devices."
+                },
+            ),
+        )
+    }
+
+    private fun openApp(ctx: Context): PendingIntent = PendingIntent.getActivity(
+        ctx, 0,
+        Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+
+    private fun base(ctx: Context, channel: String) = Notification.Builder(ctx, channel)
+        .setSmallIcon(R.drawable.ic_stat_intercourse)
+        .setColor(ACCENT)
+        .setContentIntent(openApp(ctx))
+
+    private fun action(ctx: Context, title: String, pi: PendingIntent) =
+        Notification.Action.Builder(Icon.createWithResource(ctx, R.drawable.ic_stat_intercourse), title, pi).build()
+
+    fun status(ctx: Context, title: String, text: String?): Notification {
+        val send = PendingIntent.getActivity(
+            ctx, 1, Intent(ctx, ClipActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        val b = base(ctx, CH_STATUS)
+            .setContentTitle(title)
+            .setOngoing(true)
+            .setShowWhen(false)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .addAction(action(ctx, "Send Clipboard", send))
+        if (text != null) b.setContentText(text)
+        if (Build.VERSION.SDK_INT >= 31) b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+        return b.build()
+    }
+
+    fun showStatus(ctx: Context, title: String, text: String?) = nm(ctx).notify(ID_STATUS, status(ctx, title, text))
+
+    fun pair(ctx: Context, p: JSONObject) {
+        val id = p.getLong("pair_id")
+        val name = p.getJSONObject("device").getString("name")
+        val code = p.getString("code")
+        val n = base(ctx, CH_ASK)
+            .setContentTitle("Pair with $name?")
+            .setContentText("Code $code")
+            .setStyle(Notification.BigTextStyle().bigText("Code $code\nCheck that $name shows the same code."))
+            .setCategory(Notification.CATEGORY_STATUS)
+            .setTimeoutAfter(180_000)
+            .addAction(action(ctx, "Cancel", ActionReceiver.pair(ctx, id, false)))
+            .addAction(action(ctx, "Pair", ActionReceiver.pair(ctx, id, true)))
+            .build()
+        nm(ctx).notify(pairId(id), n)
+    }
+
+    fun fileOffer(ctx: Context, f: JSONObject) {
+        val id = f.getLong("transfer_id")
+        val from = f.getString("from_name")
+        val count = f.getInt("file_count")
+        val names = f.optJSONArray("names")
+        val what = if (count == 1 && names != null && names.length() > 0) names.getString(0) else "$count files"
+        val n = base(ctx, CH_ASK)
+            .setContentTitle("$from wants to send $what")
+            .setContentText(sizeText(f.getLong("total_bytes")))
+            .setTimeoutAfter(290_000)
+            .addAction(action(ctx, "Decline", ActionReceiver.files(ctx, id, false)))
+            .addAction(action(ctx, "Accept", ActionReceiver.files(ctx, id, true)))
+            .build()
+        nm(ctx).notify(offerId(id), n)
+    }
+
+    /** "Received from Desktop": tapping opens the file (or the downloads list for several). */
+    fun received(ctx: Context, transferId: Long, from: String, name: String, uri: Uri?) {
+        val view = if (uri != null) {
+            val ext = name.substringAfterLast('.', "").lowercase()
+            val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+            Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        } else {
+            Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val pi = PendingIntent.getActivity(ctx, doneId(transferId), view, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val n = base(ctx, CH_FILES)
+            .setContentTitle("Received from $from")
+            .setContentText(name)
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .build()
+        nm(ctx).notify(doneId(transferId), n)
+    }
+
+    fun simple(ctx: Context, id: Int, title: String, text: String?) {
+        val b = base(ctx, CH_FILES).setContentTitle(title).setAutoCancel(true)
+        if (!text.isNullOrBlank()) b.setContentText(text)
+        nm(ctx).notify(id, b.build())
+    }
+
+    fun cancel(ctx: Context, id: Int) = nm(ctx).cancel(id)
+
+    fun sizeText(bytes: Long): String {
+        val units = arrayOf("bytes", "KB", "MB", "GB")
+        var v = bytes.toDouble()
+        var u = 0
+        while (v >= 1000 && u < units.size - 1) {
+            v /= 1000
+            u++
+        }
+        return if (u == 0) "$bytes bytes" else if (v < 10) "%.1f %s".format(v, units[u]) else "%.0f %s".format(v, units[u])
+    }
+}

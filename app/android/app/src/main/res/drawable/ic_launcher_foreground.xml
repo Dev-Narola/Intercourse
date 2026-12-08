@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Two linked rings, inside the 66 dp safe zone of the 108 dp adaptive icon. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:pathData="M31,54a14,14 0 1,0 28,0a14,14 0 1,0 -28,0"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="5.5" />
+    <path
+        android:pathData="M49,54a14,14 0 1,0 28,0a14,14 0 1,0 -28,0"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="5.5" />
+</vector>
