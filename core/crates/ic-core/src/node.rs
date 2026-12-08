@@ -91,6 +91,7 @@ pub(crate) struct Inner {
     shutdown: watch::Sender<bool>,
     clip: Mutex<ClipSync>,
     clip_backend: RwLock<Option<Arc<dyn ClipboardBackend>>>,
+    pub(crate) transfers: Mutex<crate::transfers::Transfers>,
 }
 
 pub(crate) struct PendingPair {
@@ -199,6 +200,7 @@ impl Node {
                 discover_until: Mutex::new(None),
                 clip: Mutex::new(ClipSync::new()),
                 clip_backend: RwLock::new(None),
+                transfers: Mutex::new(Default::default()),
                 shutdown,
             }),
         };
@@ -248,6 +250,8 @@ impl Node {
             online: online as u32,
             pending_pairs: self.pending_pairs(),
             clipboard: self.clipboard_sync_enabled(),
+            pending_files: self.pending_file_offers(),
+            downloads: self.downloads_dir().display().to_string(),
         }
     }
 
@@ -357,6 +361,29 @@ impl Node {
         }
         let from = self.inner.peers.lock().unwrap().get(id).map(|p| p.info.name.clone()).unwrap_or_default();
         self.emit(NodeEvent::ClipReceived { from, chars: text.chars().count() as u32 });
+    }
+
+    /// Where received files are saved.
+    pub fn downloads_dir(&self) -> PathBuf {
+        self.inner
+            .config
+            .lock()
+            .unwrap()
+            .downloads
+            .clone()
+            .unwrap_or_else(crate::config::default_downloads_dir)
+    }
+
+    pub(crate) fn session_conn(&self, id: &str) -> Option<quinn::Connection> {
+        let peers = self.inner.peers.lock().unwrap();
+        peers.get(id).and_then(|p| p.session.as_ref().filter(|s| s.alive()).map(|s| s.conn.clone()))
+    }
+
+    pub(crate) fn peer_name(&self, id: &str) -> String {
+        if let Some(p) = self.inner.peers.lock().unwrap().get(id) {
+            return p.info.name.clone();
+        }
+        self.inner.trust.lock().unwrap().get(id).map(|d| d.name.clone()).unwrap_or_else(|| id.to_string())
     }
 
     pub fn permissions(&self, id: &str) -> Option<Permissions> {
@@ -514,6 +541,7 @@ impl Node {
         }
         if let Some(d) = removed {
             info!("unpaired {}", d.name);
+            self.transfers_peer_gone(id);
             self.emit(NodeEvent::Unpaired { id: d.id, name: d.name });
         }
     }
@@ -646,6 +674,7 @@ impl Node {
             }
         }
         tokio::spawn(write_loop(send, rx));
+        tokio::spawn(self.clone().uni_loop(id.clone(), conn.clone()));
         tokio::spawn(self.clone().read_loop(id.clone(), sid, recv, conn));
         if !was_online {
             info!("{} is online ({addr})", info.name);
@@ -699,7 +728,10 @@ impl Node {
             }
             Msg::Unpair => self.forget(id),
             Msg::Clip(clip) => self.on_remote_clip(id, clip),
-            other => debug!(peer = %id, "not handled yet: {other:?}"),
+            Msg::FileOffer(offer) => self.on_file_offer(id, offer),
+            Msg::FileAccept { transfer_id } => self.on_file_answer(id, transfer_id, Ok(())),
+            Msg::FileReject { transfer_id, reason } => self.on_file_answer(id, transfer_id, Err(reason)),
+            Msg::FileDone { transfer_id, ok, error } => self.on_file_done(id, transfer_id, ok, error),
         }
     }
 
@@ -734,6 +766,7 @@ impl Node {
         };
         if let Some(name) = name {
             info!("{name} went offline");
+            self.transfers_peer_gone(id);
             self.emit(NodeEvent::DeviceOffline { id: id.to_string(), name });
         }
     }

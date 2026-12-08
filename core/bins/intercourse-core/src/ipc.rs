@@ -208,6 +208,14 @@ async fn dispatch(node: &Node, req: IpcRequest) -> IpcReply {
                 node.set_clipboard_sync(on)?;
                 IpcReply::Ok
             }
+            IpcRequest::SendFiles { device, paths } => {
+                let paths = paths.into_iter().map(std::path::PathBuf::from).collect();
+                IpcReply::TransferStarted { transfer_id: node.send_files(&device, paths).await? }
+            }
+            IpcRequest::FileDecision { transfer_id, accept } => {
+                node.file_decision(transfer_id, accept)?;
+                IpcReply::Ok
+            }
         })
     }
     .await;

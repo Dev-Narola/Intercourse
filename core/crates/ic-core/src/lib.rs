@@ -6,7 +6,9 @@ pub mod config;
 pub mod identity;
 pub mod node;
 mod pairing;
+mod transfers;
 pub mod trust;
 
 pub use ic_proto as proto;
 pub use node::{Node, NodeOptions};
+pub use transfers::human_bytes;

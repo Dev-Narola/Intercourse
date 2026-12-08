@@ -30,6 +30,19 @@ pub struct PairPrompt {
     pub incoming: bool,
 }
 
+/// Files another device wants to send, waiting for "Accept" (when that
+/// device's file permission is "Ask").
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct FileOfferInfo {
+    pub transfer_id: u64,
+    pub from_id: String,
+    pub from_name: String,
+    pub file_count: u32,
+    pub total_bytes: u64,
+    /// The first few names, for display.
+    pub names: Vec<String>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct StatusInfo {
     pub device: DeviceInfo,
@@ -40,19 +53,61 @@ pub struct StatusInfo {
     pub online: u32,
     pub pending_pairs: Vec<PairPrompt>,
     pub clipboard: bool,
+    pub pending_files: Vec<FileOfferInfo>,
+    /// Where received files are saved.
+    pub downloads: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum NodeEvent {
     DeviceFound(DeviceView),
-    DeviceLost { id: String },
-    DeviceOnline { id: String, name: String },
-    DeviceOffline { id: String, name: String },
-    DeviceState { id: String, state: DeviceState },
+    DeviceLost {
+        id: String,
+    },
+    DeviceOnline {
+        id: String,
+        name: String,
+    },
+    DeviceOffline {
+        id: String,
+        name: String,
+    },
+    DeviceState {
+        id: String,
+        state: DeviceState,
+    },
     PairPrompt(PairPrompt),
-    PairFinished { pair_id: u64, ok: bool, device: Option<DeviceInfo>, message: String },
-    Unpaired { id: String, name: String },
-    ClipReceived { from: String, chars: u32 },
+    PairFinished {
+        pair_id: u64,
+        ok: bool,
+        device: Option<DeviceInfo>,
+        message: String,
+    },
+    Unpaired {
+        id: String,
+        name: String,
+    },
+    ClipReceived {
+        from: String,
+        chars: u32,
+    },
+    FileOffer(FileOfferInfo),
+    TransferProgress {
+        transfer_id: u64,
+        device: String,
+        incoming: bool,
+        done_bytes: u64,
+        total_bytes: u64,
+    },
+    TransferFinished {
+        transfer_id: u64,
+        device: String,
+        incoming: bool,
+        ok: bool,
+        message: String,
+        /// For received files: the file (one) or the downloads folder (several).
+        saved_to: Option<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -85,6 +140,16 @@ pub enum IpcRequest {
     SetClipboardSync {
         on: bool,
     },
+    /// Send files and folders (absolute paths) to a paired device.
+    SendFiles {
+        device: String,
+        paths: Vec<String>,
+    },
+    /// Answer to a `FileOffer` event.
+    FileDecision {
+        transfer_id: u64,
+        accept: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -95,6 +160,7 @@ pub enum IpcReply {
     Devices(Vec<DeviceView>),
     PairStarted { pair_id: u64 },
     Event(NodeEvent),
+    TransferStarted { transfer_id: u64 },
 }
 
 #[cfg(test)]

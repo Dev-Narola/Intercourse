@@ -5,6 +5,7 @@ members = [
     "crates/ic-net",
     "crates/ic-core",
     "crates/ic-clipboard",
+    "crates/ic-files",
     "crates/ic-platform-windows",
     "bins/intercourse-core",
 ]
@@ -19,6 +20,7 @@ ic-proto = { path = "crates/ic-proto" }
 ic-net = { path = "crates/ic-net" }
 ic-core = { path = "crates/ic-core" }
 ic-clipboard = { path = "crates/ic-clipboard" }
+ic-files = { path = "crates/ic-files" }
 ic-platform-windows = { path = "crates/ic-platform-windows" }
 
 anyhow = "1"

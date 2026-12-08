@@ -9,10 +9,11 @@ publish.workspace = true
 ic-proto.workspace = true
 ic-net.workspace = true
 ic-clipboard.workspace = true
+ic-files.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 tracing.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros", "io-util"] }
+tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros", "io-util", "fs"] }
 quinn.workspace = true
 rcgen.workspace = true
 ring.workspace = true

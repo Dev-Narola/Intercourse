@@ -17,7 +17,14 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 async fn start(name: &str, dir: PathBuf) -> Node {
-    let config = Config { name: name.into(), port: 0, beacon_port: 0, discovery: false, clipboard: true };
+    let config = Config {
+        name: name.into(),
+        port: 0,
+        beacon_port: 0,
+        discovery: false,
+        clipboard: true,
+        downloads: Some(dir.join("Downloads")),
+    };
     let opts = NodeOptions { data_dir: dir, config, keys: Box::new(PlainKeys), bind_ip: Ipv4Addr::LOCALHOST };
     Node::start(opts).await.expect("node starts")
 }
@@ -198,6 +205,98 @@ async fn clipboard_latest_text_only() {
     eventually("B got the new text", || cb.writes().len() == 2).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(cc.writes(), ["hello from A"], "C no longer receives");
+}
+
+async fn finished(rx: &mut Receiver<NodeEvent>, id: u64) -> (bool, String, Option<String>) {
+    let e = next(
+        rx,
+        "transfer finished",
+        |e| matches!(e, NodeEvent::TransferFinished { transfer_id, .. } if *transfer_id == id),
+    )
+    .await;
+    match e {
+        NodeEvent::TransferFinished { ok, message, saved_to, .. } => (ok, message, saved_to),
+        _ => unreachable!(),
+    }
+}
+
+fn fixture(root: &std::path::Path) -> (PathBuf, PathBuf) {
+    let folder = root.join("Trip");
+    std::fs::create_dir_all(folder.join("day1")).unwrap();
+    std::fs::write(folder.join("notes.txt"), b"see you there").unwrap();
+    std::fs::write(folder.join("day1").join("empty.txt"), b"").unwrap();
+    let big = root.join("big.bin");
+    let data: Vec<u8> = (0..3_000_000u32).map(|i| (i.wrapping_mul(31) % 251) as u8).collect();
+    std::fs::write(&big, data).unwrap();
+    (folder, big)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_arrive_intact() {
+    let a = node("A").await;
+    let b = node("B").await;
+    pair(&a, &b).await;
+    eventually("B sees A", || b.is_online(&a.id())).await;
+    let src = temp_dir("src");
+    let (folder, big) = fixture(&src);
+
+    let mut ea = a.subscribe();
+    let mut eb = b.subscribe();
+    let id = a.send_files(&b.id(), vec![folder, big.clone()]).await.unwrap();
+    let (ok, msg, _) = finished(&mut ea, id).await;
+    assert!(ok, "{msg}");
+    let (ok, msg, saved) = finished(&mut eb, id).await;
+    assert!(ok, "{msg}");
+    let dl = b.downloads_dir();
+    assert_eq!(saved.as_deref(), Some(dl.display().to_string().as_str()));
+    assert_eq!(std::fs::read(dl.join("Trip").join("notes.txt")).unwrap(), b"see you there");
+    assert!(std::fs::read(dl.join("Trip").join("day1").join("empty.txt")).unwrap().is_empty());
+    assert_eq!(std::fs::read(dl.join("big.bin")).unwrap(), std::fs::read(&big).unwrap());
+
+    // Same name again: kept side by side, nothing overwritten, no leftovers.
+    let id = a.send_files(&b.id(), vec![big]).await.unwrap();
+    let (ok, msg, saved) = finished(&mut eb, id).await;
+    assert!(ok, "{msg}");
+    assert!(saved.unwrap().ends_with("big (1).bin"));
+    let parts = std::fs::read_dir(&dl)
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".part"));
+    assert_eq!(parts.count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_respect_permission() {
+    let a = node("A").await;
+    let b = node("B").await;
+    pair(&a, &b).await;
+    eventually("B sees A", || b.is_online(&a.id())).await;
+    let src = temp_dir("src");
+    let (_, big) = fixture(&src);
+    let mut ea = a.subscribe();
+    let mut eb = b.subscribe();
+
+    // "Ask": B is asked and says no.
+    let mut perms = b.permissions(&a.id()).unwrap();
+    perms.files = ic_proto::Access::Ask;
+    b.set_permissions(&a.id(), perms.clone()).unwrap();
+    let id = a.send_files(&b.id(), vec![big.clone()]).await.unwrap();
+    let offer = match next(&mut eb, "file offer", |e| matches!(e, NodeEvent::FileOffer(_))).await {
+        NodeEvent::FileOffer(f) => f,
+        _ => unreachable!(),
+    };
+    assert_eq!((offer.transfer_id, offer.file_count, offer.total_bytes), (id, 1, 3_000_000));
+    assert_eq!(b.pending_file_offers().len(), 1);
+    b.file_decision(id, false).unwrap();
+    let (ok, msg, _) = finished(&mut ea, id).await;
+    assert!(!ok && msg.contains("declined"), "{msg}");
+
+    // "Off": refused without asking.
+    perms.files = ic_proto::Access::Off;
+    b.set_permissions(&a.id(), perms).unwrap();
+    let id = a.send_files(&b.id(), vec![big]).await.unwrap();
+    let (ok, msg, _) = finished(&mut ea, id).await;
+    assert!(!ok && msg.contains("turned off"), "{msg}");
+    assert!(!b.downloads_dir().join("big.bin").exists());
 }
 
 async fn eventually(what: &str, cond: impl Fn() -> bool) {

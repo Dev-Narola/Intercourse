@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
+use ic_core::human_bytes;
 use ic_proto::ipc::{DeviceView, IpcReply, IpcRequest, NodeEvent, StatusInfo};
 
 use crate::ipc::Client;
@@ -34,6 +35,16 @@ pub async fn status(ipc: &str) -> Result<()> {
     println!("  address   {addrs}  (UDP {})", s.port);
     println!("  devices   {} paired, {} online", s.paired, s.online);
     println!("  clipboard {}", if s.clipboard { "shared" } else { "not shared" });
+    println!("  files to  {}", s.downloads);
+    for f in &s.pending_files {
+        println!(
+            "  waiting   {} wants to send {} file(s), {}  ->  intercourse-core accept-files {}",
+            f.from_name,
+            f.file_count,
+            human_bytes(f.total_bytes),
+            f.transfer_id
+        );
+    }
     println!("  data      {}", s.data_dir);
     for p in &s.pending_pairs {
         println!(
@@ -212,6 +223,67 @@ pub async fn clipboard(ipc: &str, on: bool) -> Result<()> {
     Ok(())
 }
 
+pub async fn send(ipc: &str, device: &str, paths: &[String]) -> Result<()> {
+    // The core runs in another folder: send absolute paths.
+    let paths = paths
+        .iter()
+        .map(|p| std::path::absolute(p).map(|a| a.display().to_string()).map_err(|e| anyhow!("{p}: {e}")))
+        .collect::<Result<Vec<_>>>()?;
+    let mut events = Client::connect(ipc).await?;
+    events.watch().await?;
+    let mut c = Client::connect(ipc).await?;
+    let id = match c.call(&IpcRequest::SendFiles { device: device.to_string(), paths }).await? {
+        IpcReply::TransferStarted { transfer_id } => transfer_id,
+        other => bail!("unexpected reply: {other:?}"),
+    };
+    println!("Waiting for {device} to accept...");
+    loop {
+        match events.next_event().await? {
+            NodeEvent::TransferProgress { transfer_id, done_bytes, total_bytes, .. } if transfer_id == id => {
+                use std::io::Write;
+                let pct = (done_bytes * 100).checked_div(total_bytes).unwrap_or(100);
+                print!("\r  {pct:>3}%  {} of {}      ", human_bytes(done_bytes), human_bytes(total_bytes));
+                std::io::stdout().flush()?;
+            }
+            NodeEvent::TransferFinished { transfer_id, ok, message, .. } if transfer_id == id => {
+                println!();
+                return if ok {
+                    println!("{message}.");
+                    Ok(())
+                } else {
+                    Err(anyhow!(message))
+                };
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Answers a file offer (when a device's files permission is "Ask").
+pub async fn file_decide(ipc: &str, id: Option<u64>, accept: bool) -> Result<()> {
+    let mut c = Client::connect(ipc).await?;
+    let id = match id {
+        Some(id) => id,
+        None => {
+            let pending = status_info(&mut c).await?.pending_files;
+            match pending.as_slice() {
+                [] => bail!("no files are waiting"),
+                [one] => one.transfer_id,
+                many => bail!(
+                    "several offers are waiting; add the number: {}",
+                    many.iter()
+                        .map(|f| format!("{} ({})", f.transfer_id, f.from_name))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            }
+        }
+    };
+    c.call(&IpcRequest::FileDecision { transfer_id: id, accept }).await?;
+    println!("{}", if accept { "Accepted." } else { "Declined." });
+    Ok(())
+}
+
 pub async fn watch(ipc: &str) -> Result<()> {
     let mut events = Client::connect(ipc).await?;
     events.watch().await?;
@@ -243,5 +315,20 @@ fn print_event(e: &NodeEvent) {
         NodeEvent::PairFinished { ok: false, message, .. } => println!("failed    {message}"),
         NodeEvent::Unpaired { name, .. } => println!("unpaired  {name}"),
         NodeEvent::ClipReceived { from, chars } => println!("clipboard {chars} characters from {from}"),
+        NodeEvent::FileOffer(f) => println!(
+            "files     {} wants to send {} file(s), {}  ->  intercourse-core accept-files {}",
+            f.from_name,
+            f.file_count,
+            human_bytes(f.total_bytes),
+            f.transfer_id
+        ),
+        NodeEvent::TransferProgress { .. } => {}
+        NodeEvent::TransferFinished { ok, message, saved_to, .. } => {
+            let tag = if *ok { "files" } else { "failed" };
+            match saved_to {
+                Some(path) => println!("{tag:<9} {message} -> {path}"),
+                None => println!("{tag:<9} {message}"),
+            }
+        }
     }
 }

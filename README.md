@@ -11,7 +11,7 @@ Connect all your own devices — Windows, Linux and Android — into one persona
 
 No root, no cloud, no accounts. Everything stays on your network, encrypted, between devices you paired yourself. Built to use very little memory.
 
-> **Status:** early development. Working today: device identity, discovery, pairing with a 6-digit code, and an encrypted always-on link between paired devices (desktop command line). See [docs/](docs/README.md) for the PRD, architecture, UI/UX design and a one-page user guide.
+> **Status:** early development. Working today on Windows (command line): discovery, pairing with a 6-digit code, an encrypted always-on link between paired devices, clipboard sync and file sharing. See [docs/](docs/README.md) for the PRD, architecture, UI/UX design and a one-page user guide.
 
 ## Repository layout
 
@@ -43,4 +43,12 @@ intercourse-core accept                # on the other PC, if the codes match
 intercourse-core devices               # both now show "online"
 ```
 
-Other commands: `status`, `watch`, `unpair <device>`, `rename <name>`, `help`.
+Copy text on one PC and paste on the other. To send files or folders:
+
+```powershell
+intercourse-core send <device> C:\path\to\photo.jpg C:\path\to\folder
+```
+
+They land in `Downloads\Intercourse` on the other PC.
+
+Other commands: `status`, `watch`, `clipboard on|off`, `accept-files`, `unpair <device>`, `rename <name>`, `help`.

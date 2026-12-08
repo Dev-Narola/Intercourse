@@ -1,0 +1,16 @@
+[package]
+name = "ic-files"
+description = "Intercourse file transfer pieces: safe names, folder walking, verified file streams"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ic-proto.workspace = true
+anyhow.workspace = true
+quinn.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util"] }
+blake3 = { version = "1", default-features = false, features = ["std", "pure"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt"] }

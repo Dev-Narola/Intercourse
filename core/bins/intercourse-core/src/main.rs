@@ -28,6 +28,9 @@ Commands:
   unpair <device>      Remove a paired device
   rename <name>        Change this device's name
   clipboard on|off     Share copied text with paired devices
+  send <device> <path>...  Send files or folders
+  accept-files [number]    Accept files another device is offering
+  reject-files [number]    Decline them
   watch                Print what happens, live
 
 Options (for `run`):
@@ -64,6 +67,8 @@ enum Command {
     Unpair(String),
     Rename(String),
     Clipboard(bool),
+    Send(String, Vec<String>),
+    FileDecide(Option<u64>, bool),
     Watch,
     Help,
     Version,
@@ -111,6 +116,16 @@ fn parse(args: Vec<String>) -> Result<(Opts, Command)> {
             Some("off") => Command::Clipboard(false),
             _ => bail!("use: clipboard on | clipboard off"),
         },
+        Some("send") => {
+            let device = arg(1, "device")?;
+            let paths = words[2..].to_vec();
+            if paths.is_empty() {
+                bail!("missing files to send");
+            }
+            Command::Send(device, paths)
+        }
+        Some("accept-files") | Some("receive") => Command::FileDecide(number(1)?, true),
+        Some("reject-files") => Command::FileDecide(number(1)?, false),
         Some("watch") => Command::Watch,
         Some("help") => Command::Help,
         Some(other) => bail!("unknown command \"{other}\""),
@@ -143,6 +158,8 @@ fn main() {
             Command::Unpair(device) => cli::unpair(&ipc, &device).await,
             Command::Rename(name) => cli::rename(&ipc, &name).await,
             Command::Clipboard(on) => cli::clipboard(&ipc, on).await,
+            Command::Send(device, paths) => cli::send(&ipc, &device, &paths).await,
+            Command::FileDecide(id, accept) => cli::file_decide(&ipc, id, accept).await,
             Command::Watch => cli::watch(&ipc).await,
             Command::Help => {
                 print!("{USAGE}");

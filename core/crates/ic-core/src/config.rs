@@ -22,6 +22,9 @@ pub struct Config {
     pub discovery: bool,
     /// Share copied text with paired devices (each device can also be switched off).
     pub clipboard: bool,
+    /// Where received files go. Default: `Downloads/Intercourse` in the user's home.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub downloads: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -32,6 +35,7 @@ impl Default for Config {
             beacon_port: BEACON_PORT,
             discovery: true,
             clipboard: true,
+            downloads: None,
         }
     }
 }
@@ -62,6 +66,15 @@ pub fn default_device_name() -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "My device".into())
+}
+
+/// `Downloads/Intercourse` in the user's home folder.
+pub fn default_downloads_dir() -> PathBuf {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+    match home {
+        Some(h) => h.join("Downloads").join("Intercourse"),
+        None => std::env::temp_dir().join("Intercourse"),
+    }
 }
 
 /// Per-user data folder: `%APPDATA%\Intercourse` on Windows,
