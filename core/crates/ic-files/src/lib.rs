@@ -50,6 +50,25 @@ pub fn collect(paths: &[PathBuf]) -> Result<Vec<Outgoing>> {
     Ok(out)
 }
 
+/// Single files given with the names to send them under. For paths that
+/// don't carry a useful name, such as Android's `/proc/self/fd/N`.
+pub fn collect_named(items: &[(PathBuf, String)]) -> Result<Vec<Outgoing>> {
+    ensure!(items.len() <= MAX_FILES, "too many files (the limit is {MAX_FILES})");
+    let mut out = Vec::with_capacity(items.len());
+    for (path, name) in items {
+        let meta = std::fs::metadata(path).with_context(|| format!("can't open {name}"))?;
+        ensure!(meta.is_file(), "{name} isn't a file");
+        let name = name.rsplit(['/', '\\']).next().unwrap_or(name).trim().to_string();
+        let name = if name.is_empty() { "file".to_string() } else { name };
+        out.push(Outgoing {
+            path: path.clone(),
+            entry: FileEntry { name: name.clone(), rel_path: name, size: meta.len() },
+        });
+    }
+    ensure!(!out.is_empty(), "there is nothing to send");
+    Ok(out)
+}
+
 fn walk(dir: &Path, rel: &str, depth: usize, out: &mut Vec<Outgoing>) -> Result<()> {
     ensure!(depth <= MAX_DEPTH, "folders are nested too deeply");
     let mut entries = std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;

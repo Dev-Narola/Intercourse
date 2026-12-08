@@ -58,6 +58,19 @@ pub struct StatusInfo {
     pub downloads: String,
 }
 
+/// Where sound goes (PRD F3).
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct SoundInfo {
+    /// This device can send what it plays (PCs; not phones).
+    pub can_send: bool,
+    /// The device this one's sound is going to, if any.
+    pub sending_to: Option<String>,
+    /// Sound follows whichever device has earbuds or headphones connected.
+    pub follow: bool,
+    /// Devices whose sound is playing here.
+    pub playing_from: Vec<String>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum NodeEvent {
     DeviceFound(DeviceView),
@@ -108,6 +121,7 @@ pub enum NodeEvent {
         /// For received files: the file (one) or the downloads folder (several).
         saved_to: Option<String>,
     },
+    Sound(SoundInfo),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -150,6 +164,19 @@ pub enum IpcRequest {
         transfer_id: u64,
         accept: bool,
     },
+    SoundStatus,
+    /// Send this device's sound to a paired device (`None`: play it here).
+    SetSoundRoute {
+        target: Option<String>,
+    },
+    /// Ask a paired device to send (or stop sending) its sound here.
+    WantSound {
+        device: String,
+        on: bool,
+    },
+    SetSoundFollow {
+        on: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -161,6 +188,7 @@ pub enum IpcReply {
     PairStarted { pair_id: u64 },
     Event(NodeEvent),
     TransferStarted { transfer_id: u64 },
+    Sound(SoundInfo),
 }
 
 #[cfg(test)]

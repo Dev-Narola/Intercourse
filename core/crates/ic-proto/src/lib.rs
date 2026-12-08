@@ -195,10 +195,67 @@ pub enum Msg {
     State(DeviceState),
     Clip(ClipText),
     FileOffer(FileOffer),
-    FileAccept { transfer_id: u64 },
-    FileReject { transfer_id: u64, reason: String },
-    FileDone { transfer_id: u64, ok: bool, error: Option<String> },
+    FileAccept {
+        transfer_id: u64,
+    },
+    FileReject {
+        transfer_id: u64,
+        reason: String,
+    },
+    FileDone {
+        transfer_id: u64,
+        ok: bool,
+        error: Option<String>,
+    },
     Unpair,
+    /// I'm sending you what I play, as audio datagrams tagged `stream`.
+    AudioStart {
+        stream: u8,
+        format: AudioFormat,
+    },
+    AudioStop {
+        stream: u8,
+    },
+    /// Please start (or stop) sending me what you play.
+    AudioWant {
+        on: bool,
+    },
+}
+
+/// Raw PCM: signed 16-bit little-endian, interleaved.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioFormat {
+    pub rate: u32,
+    pub channels: u8,
+}
+
+/// QUIC datagrams between paired devices start with a kind byte.
+pub mod datagram {
+    pub const AUDIO: u8 = 1;
+    /// kind, stream, sequence number (u32 LE)
+    pub const AUDIO_HEADER: usize = 6;
+
+    /// An audio datagram: header, then the samples as i16 LE.
+    pub fn audio(stream: u8, seq: u32, samples: &[i16]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(AUDIO_HEADER + samples.len() * 2);
+        out.push(AUDIO);
+        out.push(stream);
+        out.extend_from_slice(&seq.to_le_bytes());
+        for s in samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    /// `(stream, seq, samples)` of an audio datagram.
+    pub fn parse_audio(d: &[u8]) -> Option<(u8, u32, impl Iterator<Item = i16> + '_)> {
+        if d.len() < AUDIO_HEADER || d[0] != AUDIO {
+            return None;
+        }
+        let seq = u32::from_le_bytes([d[2], d[3], d[4], d[5]]);
+        let body = &d[AUDIO_HEADER..];
+        Some((d[1], seq, body.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b))))
+    }
 }
 
 /// Messages of the pairing handshake (commit-then-reveal, then both users confirm
@@ -252,6 +309,9 @@ mod tests {
             Msg::FileDone { transfer_id: 9, ok: false, error: Some("x".into()) },
             Msg::State(DeviceState { locked: true, battery: Some(80), ..Default::default() }),
             Msg::Unpair,
+            Msg::AudioStart { stream: 3, format: AudioFormat { rate: 48_000, channels: 2 } },
+            Msg::AudioStop { stream: 3 },
+            Msg::AudioWant { on: true },
         ];
         for m in msgs {
             let bytes = encode(&m).unwrap();
@@ -265,6 +325,17 @@ mod tests {
         let m = PairMsg::Commit { device: dev(), commit: [5u8; 32] };
         let back: PairMsg = decode(&encode(&m).unwrap()).unwrap();
         assert_eq!(m, back);
+    }
+
+    #[test]
+    fn audio_datagrams() {
+        let d = datagram::audio(7, 0x0102_0304, &[1, -2, i16::MAX, i16::MIN]);
+        assert_eq!(d.len(), datagram::AUDIO_HEADER + 8);
+        let (stream, seq, samples) = datagram::parse_audio(&d).unwrap();
+        assert_eq!((stream, seq), (7, 0x0102_0304));
+        assert_eq!(samples.collect::<Vec<_>>(), vec![1, -2, i16::MAX, i16::MIN]);
+        assert!(datagram::parse_audio(&[2, 0, 0, 0, 0, 0]).is_none());
+        assert!(datagram::parse_audio(&[1, 0]).is_none());
     }
 
     #[test]

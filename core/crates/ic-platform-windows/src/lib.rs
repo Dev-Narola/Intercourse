@@ -12,6 +12,10 @@ mod dpapi;
 #[cfg(windows)]
 mod icon;
 #[cfg(windows)]
+pub mod sound;
+#[cfg(windows)]
+pub mod state;
+#[cfg(windows)]
 mod tray;
 
 #[cfg(windows)]

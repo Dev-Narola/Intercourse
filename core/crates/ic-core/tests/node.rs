@@ -24,6 +24,7 @@ async fn start(name: &str, dir: PathBuf) -> Node {
         discovery: false,
         clipboard: true,
         downloads: Some(dir.join("Downloads")),
+        sound_follow: true,
     };
     let opts = NodeOptions { data_dir: dir, config, keys: Box::new(PlainKeys), bind_ip: Ipv4Addr::LOCALHOST };
     Node::start(opts).await.expect("node starts")
@@ -297,6 +298,119 @@ async fn files_respect_permission() {
     let (ok, msg, _) = finished(&mut ea, id).await;
     assert!(!ok && msg.contains("turned off"), "{msg}");
     assert!(!b.downloads_dir().join("big.bin").exists());
+}
+
+/// A pretend sound card: capturing yields a steady signal, the speaker records
+/// what it is given.
+struct FakeAudio {
+    capture: bool,
+    heard: std::sync::Arc<std::sync::Mutex<Vec<i16>>>,
+    muted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct StopOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl FakeAudio {
+    fn new(capture: bool) -> Self {
+        Self { capture, heard: Default::default(), muted: Default::default() }
+    }
+
+    /// Calls `f` every 10 ms on a thread until the handle is dropped.
+    fn every_10ms(mut f: impl FnMut() + Send + 'static) -> ic_core::audio::AudioHandle {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s = stop.clone();
+        std::thread::spawn(move || {
+            while !s.load(std::sync::atomic::Ordering::Relaxed) {
+                f();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        ic_core::audio::AudioHandle::new(StopOnDrop(stop))
+    }
+}
+
+impl ic_core::audio::AudioBackend for FakeAudio {
+    fn can_capture(&self) -> bool {
+        self.capture
+    }
+
+    fn capture_playback(
+        &self,
+        mut on_pcm: ic_core::audio::PcmSink,
+    ) -> anyhow::Result<ic_core::audio::AudioHandle> {
+        let fmt = ic_proto::AudioFormat { rate: 48_000, channels: 2 };
+        let chunk = vec![1000i16; 480 * 2];
+        Ok(Self::every_10ms(move || on_pcm(&chunk, fmt)))
+    }
+
+    fn open_output(
+        &self,
+        mut fill: ic_core::audio::PcmSource,
+    ) -> anyhow::Result<ic_core::audio::AudioHandle> {
+        // A different rate than the sender's, so resampling is exercised too.
+        let fmt = ic_proto::AudioFormat { rate: 44_100, channels: 2 };
+        let heard = self.heard.clone();
+        Ok(Self::every_10ms(move || {
+            let mut buf = vec![0i16; 441 * 2];
+            fill(&mut buf, fmt);
+            heard.lock().unwrap().extend(buf);
+        }))
+    }
+
+    fn mute_local(&self, muted: bool) {
+        self.muted.store(muted, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sound_goes_where_asked_and_follows_earbuds() {
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    let pc = node("PC").await;
+    let phone = node("Phone").await;
+    pair(&pc, &phone).await;
+    let pc_audio = Arc::new(FakeAudio::new(true));
+    let phone_audio = Arc::new(FakeAudio::new(false));
+    pc.set_audio_backend(pc_audio.clone());
+    phone.set_audio_backend(phone_audio.clone());
+    let heard_signal = || phone_audio.heard.lock().unwrap().iter().filter(|&&s| s == 1000).count() > 4410;
+
+    // Chosen by the user.
+    pc.set_sound_route(Some(&phone.id())).await.unwrap();
+    assert_eq!(pc.sound_info().sending_to, Some(phone.id()));
+    assert!(pc_audio.muted.load(Ordering::Relaxed), "the PC's speakers are muted meanwhile");
+    eventually("the phone plays the PC's sound", heard_signal).await;
+    assert_eq!(phone.sound_info().playing_from, vec![pc.id()]);
+    pc.set_sound_route(None).await.unwrap();
+    assert!(!pc_audio.muted.load(Ordering::Relaxed));
+    eventually("the phone stops", || phone.sound_info().playing_from.is_empty()).await;
+
+    // Follows the earbuds.
+    let earbuds = |on| ic_proto::DeviceState { headphones: on, screen_on: true, ..Default::default() };
+    phone.set_local_state(earbuds(true));
+    eventually("sound follows the earbuds", || pc.sound_info().sending_to == Some(phone.id())).await;
+    phone.set_local_state(earbuds(false));
+    eventually("and comes back", || pc.sound_info().sending_to.is_none()).await;
+
+    // Asked for by the phone.
+    phone.want_sound(&pc.id(), true).await.unwrap();
+    eventually("the phone asked for it", || pc.sound_info().sending_to == Some(phone.id())).await;
+    phone.want_sound(&pc.id(), false).await.unwrap();
+    eventually("and stopped it", || pc.sound_info().sending_to.is_none()).await;
+
+    // Turned off for the phone: refused.
+    let mut perms = pc.permissions(&phone.id()).unwrap();
+    perms.sound = false;
+    pc.set_permissions(&phone.id(), perms).unwrap();
+    let err = pc.set_sound_route(Some(&phone.id())).await.unwrap_err();
+    assert!(err.to_string().contains("turned off"), "{err}");
 }
 
 async fn eventually(what: &str, cond: impl Fn() -> bool) {

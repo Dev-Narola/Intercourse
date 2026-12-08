@@ -63,11 +63,23 @@ pub struct TrayState {
     pub clipboard: bool,
     /// A transfer in progress, e.g. "Receiving from Pixel: 40%".
     pub activity: Option<String>,
+    /// This PC can send its sound elsewhere.
+    pub can_send_sound: bool,
+    /// The device this PC's sound plays on (`None`: here).
+    pub sound_to: Option<String>,
+    /// Sound follows whichever device has earbuds connected.
+    pub sound_follow: bool,
+    /// Names of devices whose sound plays here.
+    pub sound_from: Vec<String>,
 }
 
 impl TrayState {
     fn online(&self) -> Vec<&TrayDevice> {
         self.paired.iter().filter(|d| d.online).collect()
+    }
+
+    fn name_of(&self, id: &str) -> Option<&str> {
+        self.paired.iter().find(|d| d.id == id).map(|d| d.name.as_str())
     }
 
     /// The text shown when hovering over the icon.
@@ -79,7 +91,10 @@ impl TrayState {
             (None, _, [one]) => format!("Connected to {}", one.name),
             (None, _, many) => format!("{} devices connected", many.len()),
         };
-        format!("Intercourse\n{line}")
+        match self.sound_to.as_deref().and_then(|id| self.name_of(id)) {
+            Some(to) => format!("Intercourse\n{line}\nSound plays on {to}"),
+            None => format!("Intercourse\n{line}"),
+        }
     }
 }
 
@@ -93,6 +108,9 @@ pub enum TrayAction {
     Unpair(String),
     SetClipboard(bool),
     OpenDownloads,
+    /// Play this PC's sound on a device (`None`: here).
+    SoundTo(Option<String>),
+    SetSoundFollow(bool),
     Quit,
 }
 
@@ -513,6 +531,24 @@ impl Menu {
                 }
                 insert(root, "Send Files", 0, sub, PLAIN);
             }
+        }
+        if s.can_send_sound {
+            let sub = CreatePopupMenu();
+            let here = Cmd::Do(TrayAction::SoundTo(None));
+            self.add(sub, "This PC", here, Look { checked: s.sound_to.is_none(), radio: true, ..PLAIN });
+            for d in s.online() {
+                let on = s.sound_to.as_deref() == Some(d.id.as_str());
+                let cmd = Cmd::Do(TrayAction::SoundTo(Some(d.id.clone())));
+                self.add(sub, &d.name, cmd, Look { checked: on, radio: true, ..PLAIN });
+            }
+            separator(sub);
+            let follow = Cmd::Do(TrayAction::SetSoundFollow(!s.sound_follow));
+            self.add(sub, "Follow My Earbuds", follow, Look { checked: s.sound_follow, ..PLAIN });
+            insert(root, "Play Sound On", 0, sub, PLAIN);
+        }
+        if !s.sound_from.is_empty() {
+            let text = format!("Playing sound from {}", s.sound_from.join(", "));
+            insert(root, &text, 0, std::ptr::null_mut(), GRAY);
         }
         fill_nearby(nearby);
         insert(root, "Add a Device", 0, nearby, PLAIN);

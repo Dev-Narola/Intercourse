@@ -109,6 +109,7 @@ async fn run(settings: daemon::Settings, ipc_name: String) -> Result<()> {
         transfers: Mutex::default(),
         prompts: Mutex::default(),
         declined: Mutex::default(),
+        sound_to: Mutex::default(),
     }));
     app.refresh();
     let s = node.status();
@@ -181,6 +182,8 @@ struct Inner {
     prompts: Mutex<HashMap<Prompt, String>>,
     /// Pairings the user turned down here (no "didn't finish" notice for those).
     declined: Mutex<HashSet<u64>>,
+    /// Where this PC's sound went last, to announce changes.
+    sound_to: Mutex<Option<String>>,
 }
 
 #[derive(Clone)]
@@ -202,12 +205,24 @@ impl App {
             kind: d.info.platform.display().into(),
             online: d.online,
         };
+        let sound = self.node.sound_info();
+        let name_of = |id: &String| {
+            devices
+                .iter()
+                .find(|d| &d.info.id == id)
+                .map(|d| d.info.name.clone())
+                .unwrap_or_else(|| id.clone())
+        };
         self.tray.set_state(TrayState {
             this_device: self.node.me().name,
             paired: devices.iter().filter(|d| d.paired).map(tray_device).collect(),
             nearby: devices.iter().filter(|d| !d.paired).map(tray_device).collect(),
             clipboard: self.node.clipboard_sync_enabled(),
             activity: self.activity(),
+            can_send_sound: sound.can_send,
+            sound_to: sound.sending_to.clone(),
+            sound_follow: sound.follow,
+            sound_from: sound.playing_from.iter().map(name_of).collect(),
         });
     }
 
@@ -274,6 +289,19 @@ impl App {
                     (false, false) => (format!("Couldn't send to {device}"), None),
                 };
                 self.tray.notify(&title, &message, open);
+            }
+            NodeEvent::Sound(info) => {
+                let before = std::mem::replace(&mut *self.sound_to.lock().unwrap(), info.sending_to.clone());
+                if before != info.sending_to {
+                    match &info.sending_to {
+                        Some(id) => self.tray.notify(
+                            &format!("Sound now plays on {}", self.device_name(id)),
+                            "This PC's speakers are muted meanwhile.",
+                            None,
+                        ),
+                        None => self.tray.notify("Sound is back on this PC", "", None),
+                    }
+                }
             }
             _ => {}
         }
@@ -389,6 +417,21 @@ impl App {
                     let _ = std::fs::create_dir_all(&dir);
                     dialogs::open_path(&dir);
                 });
+            }
+            TrayAction::SoundTo(target) => {
+                tokio::spawn(async move {
+                    if let Err(e) = app.node.set_sound_route(target.as_deref()).await {
+                        let name = target.map(|id| app.device_name(&id)).unwrap_or_else(|| "this PC".into());
+                        app.tray.notify(&format!("Couldn't play sound on {name}"), &format!("{e:#}"), None);
+                    }
+                    app.refresh();
+                });
+            }
+            TrayAction::SetSoundFollow(on) => {
+                if let Err(e) = self.node.set_sound_follow(on) {
+                    self.tray.notify("Couldn't change the sound setting", &format!("{e:#}"), None);
+                }
+                self.refresh();
             }
             TrayAction::Quit => {}
         }

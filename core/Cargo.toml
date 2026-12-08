@@ -7,6 +7,8 @@ members = [
     "crates/ic-clipboard",
     "crates/ic-files",
     "crates/ic-platform-windows",
+    "crates/ic-platform-android",
+    "crates/ic-audio",
     "bins/intercourse-core",
 ]
 
@@ -22,9 +24,14 @@ ic-core = { path = "crates/ic-core" }
 ic-clipboard = { path = "crates/ic-clipboard" }
 ic-files = { path = "crates/ic-files" }
 ic-platform-windows = { path = "crates/ic-platform-windows" }
+ic-audio = { path = "crates/ic-audio" }
 
 anyhow = "1"
+bytes = "1"
+# Audio I/O: WASAPI (incl. loopback) on Windows, AAudio on Android, ALSA on Linux.
+cpal = "0.18"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 tokio = { version = "1", default-features = false }
 tracing = "0.1"

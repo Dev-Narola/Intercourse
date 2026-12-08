@@ -284,6 +284,50 @@ pub async fn file_decide(ipc: &str, id: Option<u64>, accept: bool) -> Result<()>
     Ok(())
 }
 
+pub enum SoundCmd {
+    Show,
+    /// `None` = back to this device's speakers.
+    Route(Option<String>),
+    Follow(bool),
+}
+
+pub async fn sound(ipc: &str, cmd: SoundCmd) -> Result<()> {
+    let mut c = Client::connect(ipc).await?;
+    let req = match cmd {
+        SoundCmd::Show => IpcRequest::SoundStatus,
+        SoundCmd::Route(target) => IpcRequest::SetSoundRoute { target },
+        SoundCmd::Follow(on) => IpcRequest::SetSoundFollow { on },
+    };
+    let info = match c.call(&req).await? {
+        IpcReply::Sound(s) => s,
+        other => bail!("unexpected reply: {other:?}"),
+    };
+    let names = device_list(&mut c).await?;
+    let name = |id: &str| {
+        names
+            .iter()
+            .find(|d| d.info.id == id)
+            .map(|d| d.info.name.clone())
+            .unwrap_or_else(|| short(id).to_string())
+    };
+    if !info.can_send {
+        println!("This device can't send its sound.");
+    } else {
+        match &info.sending_to {
+            Some(id) => println!("Sound plays on {} (speakers here are muted)", name(id)),
+            None => println!("Sound plays here"),
+        }
+        println!(
+            "Follow earbuds: {}",
+            if info.follow { "on (moves to a device when earbuds connect to it)" } else { "off" }
+        );
+    }
+    for id in &info.playing_from {
+        println!("Playing sound from {}", name(id));
+    }
+    Ok(())
+}
+
 pub async fn watch(ipc: &str) -> Result<()> {
     let mut events = Client::connect(ipc).await?;
     events.watch().await?;
@@ -330,5 +374,9 @@ fn print_event(e: &NodeEvent) {
                 None => println!("{tag:<9} {message}"),
             }
         }
+        NodeEvent::Sound(s) => match &s.sending_to {
+            Some(id) => println!("sound     plays on {}", short(id)),
+            None => println!("sound     plays here"),
+        },
     }
 }

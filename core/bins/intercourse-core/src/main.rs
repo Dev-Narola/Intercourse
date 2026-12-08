@@ -29,7 +29,10 @@ Commands:
   send <device> <path>...  Send files or folders
   accept-files [number]    Accept files another device is offering
   reject-files [number]    Decline them
-  watch                Print what happens, live
+  sound                Where this PC's sound plays
+  sound <device>|here  Play this PC's sound on a device, or back here
+  sound follow on|off  Send sound to whichever device has earbuds in
+  watch               Print what happens, live
 
 Options (for `run`):
   --data <dir>         Data folder (default: %APPDATA%\\Intercourse)
@@ -67,6 +70,7 @@ enum Command {
     Clipboard(bool),
     Send(String, Vec<String>),
     FileDecide(Option<u64>, bool),
+    Sound(cli::SoundCmd),
     Watch,
     Help,
     Version,
@@ -124,6 +128,16 @@ fn parse(args: Vec<String>) -> Result<(Opts, Command)> {
         }
         Some("accept-files") | Some("receive") => Command::FileDecide(number(1)?, true),
         Some("reject-files") => Command::FileDecide(number(1)?, false),
+        Some("sound") => {
+            Command::Sound(match (words.get(1).map(String::as_str), words.get(2).map(String::as_str)) {
+                (None, _) => cli::SoundCmd::Show,
+                (Some("follow"), Some("on")) => cli::SoundCmd::Follow(true),
+                (Some("follow"), Some("off")) => cli::SoundCmd::Follow(false),
+                (Some("follow"), _) => bail!("use: sound follow on | sound follow off"),
+                (Some("here") | Some("off") | Some("local"), None) => cli::SoundCmd::Route(None),
+                _ => cli::SoundCmd::Route(Some(words[1..].join(" "))),
+            })
+        }
         Some("watch") => Command::Watch,
         Some("help") => Command::Help,
         Some(other) => bail!("unknown command \"{other}\""),
@@ -158,6 +172,7 @@ fn main() {
             Command::Clipboard(on) => cli::clipboard(&ipc, on).await,
             Command::Send(device, paths) => cli::send(&ipc, &device, &paths).await,
             Command::FileDecide(id, accept) => cli::file_decide(&ipc, id, accept).await,
+            Command::Sound(cmd) => cli::sound(&ipc, cmd).await,
             Command::Watch => cli::watch(&ipc).await,
             Command::Help => {
                 print!("{USAGE}");

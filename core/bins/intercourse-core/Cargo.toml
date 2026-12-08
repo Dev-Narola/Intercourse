@@ -26,6 +26,7 @@ path = "src/bin/intercourse/main.rs"
 ic-proto.workspace = true
 ic-net.workspace = true
 ic-core.workspace = true
+ic-audio.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

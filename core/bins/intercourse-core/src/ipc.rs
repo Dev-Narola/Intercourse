@@ -172,54 +172,9 @@ where
                 }
             }
         }
-        let reply = dispatch(&node, req).await;
+        let reply = node.request(req).await;
         write_frame(&mut wr, &reply).await?;
     }
-}
-
-async fn dispatch(node: &Node, req: IpcRequest) -> IpcReply {
-    let result: Result<IpcReply> = async {
-        Ok(match req {
-            IpcRequest::Status => IpcReply::Status(node.status()),
-            IpcRequest::Devices => IpcReply::Devices(node.devices()),
-            IpcRequest::Discover => {
-                node.discover();
-                IpcReply::Ok
-            }
-            IpcRequest::Pair { target } => IpcReply::PairStarted { pair_id: node.pair(&target).await? },
-            IpcRequest::PairDecision { pair_id, accept } => {
-                node.pair_decision(pair_id, accept)?;
-                IpcReply::Ok
-            }
-            IpcRequest::Unpair { device } => {
-                node.unpair(&device).await?;
-                IpcReply::Ok
-            }
-            IpcRequest::Rename { name } => {
-                node.rename(&name)?;
-                IpcReply::Ok
-            }
-            IpcRequest::SetPermissions { device, perms } => {
-                node.set_permissions(&device, perms)?;
-                IpcReply::Ok
-            }
-            IpcRequest::Watch => IpcReply::Ok, // handled in `handle`
-            IpcRequest::SetClipboardSync { on } => {
-                node.set_clipboard_sync(on)?;
-                IpcReply::Ok
-            }
-            IpcRequest::SendFiles { device, paths } => {
-                let paths = paths.into_iter().map(std::path::PathBuf::from).collect();
-                IpcReply::TransferStarted { transfer_id: node.send_files(&device, paths).await? }
-            }
-            IpcRequest::FileDecision { transfer_id, accept } => {
-                node.file_decision(transfer_id, accept)?;
-                IpcReply::Ok
-            }
-        })
-    }
-    .await;
-    result.unwrap_or_else(|e| IpcReply::Error(format!("{e:#}")))
 }
 
 /// Client side, used by the command line (and later the tray).

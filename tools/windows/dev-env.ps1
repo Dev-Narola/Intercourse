@@ -21,6 +21,8 @@ if (Test-Path $sdk) {
     $env:ANDROID_HOME = $sdk
     $env:ANDROID_SDK_ROOT = $sdk
     $paths += (Join-Path $sdk 'cmdline-tools\latest\bin'), (Join-Path $sdk 'platform-tools')
+    $ndk = Get-ChildItem -Directory (Join-Path $sdk 'ndk') -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+    if ($ndk) { $env:ANDROID_NDK_HOME = $ndk.FullName }   # for cargo ndk
 }
 $flutter = Join-Path $DevRoot 'flutter'
 if (Test-Path $flutter) { $paths += (Join-Path $flutter 'bin') }

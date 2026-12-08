@@ -1,0 +1,231 @@
+//! Intercourse on Android: the core as a shared library (`libintercourse_android.so`)
+//! that the app's foreground service loads. Kotlin drives it through the JNI
+//! functions in [`jni_api`] (class `app.intercourse.Native`):
+//!
+//! - `start(dataDir, downloadsDir, deviceName)` starts the node (once);
+//! - `request(json)` answers an `IpcRequest` with an `IpcReply`, both JSON;
+//! - `nextEvent(timeoutMs)` waits for the next [`AppEvent`] as JSON, such as
+//!   a node event or "put this text on the clipboard";
+//! - `localCopy(text)` reports text copied on the phone;
+//! - `sendFiles(device, json)` sends files the app opened, under their names;
+//! - `setState(json)` reports the phone's state (`DeviceState` as JSON), such as
+//!   earbuds connecting, so PC sound can follow them;
+//! - `stop()`.
+//!
+//! Sound from PCs plays through AAudio (`ic-audio`), straight from the core.
+//!
+//! Kotlin calls these from its own threads, never the main thread: requests
+//! may wait on the network.
+
+mod jni_api;
+mod logging;
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{anyhow, Result};
+use ic_clipboard::ClipboardBackend;
+use ic_core::config::Config;
+use ic_core::identity::PlainKeys;
+use ic_core::{Node, NodeOptions};
+use ic_proto::ipc::{IpcReply, IpcRequest, NodeEvent};
+use ic_proto::DeviceState;
+use serde::Serialize;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::mpsc;
+use tracing::{debug, info};
+
+/// Something for the app to handle, sent to Kotlin as JSON:
+/// `{"node": {...}}` or `{"set_clipboard": "text"}`.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppEvent {
+    /// Anything the core reports: devices, pairing, transfers...
+    Node(NodeEvent),
+    /// Text copied on another device: put it on this phone's clipboard.
+    SetClipboard(String),
+}
+
+/// Received text goes to the app, which owns the Android clipboard.
+struct AppClipboard(mpsc::UnboundedSender<AppEvent>);
+
+impl ClipboardBackend for AppClipboard {
+    fn set_text(&self, text: &str) -> Result<()> {
+        self.0.send(AppEvent::SetClipboard(text.to_string())).map_err(|_| anyhow!("the app isn't listening"))
+    }
+}
+
+/// A running core.
+pub struct Bridge {
+    rt: tokio::runtime::Runtime,
+    node: Node,
+    events: Mutex<mpsc::UnboundedReceiver<AppEvent>>,
+}
+
+impl Bridge {
+    /// Starts the node. `name` names this device on first start only (it can
+    /// be renamed later); `downloads` is where received files go unless the
+    /// user chose another folder.
+    pub fn start(data_dir: &Path, downloads: &Path, name: &str) -> Result<Bridge> {
+        Self::start_with(data_dir, downloads, name, |_| {})
+    }
+
+    fn start_with(
+        data_dir: &Path,
+        downloads: &Path,
+        name: &str,
+        adjust: impl FnOnce(&mut NodeOptions),
+    ) -> Result<Bridge> {
+        std::fs::create_dir_all(data_dir)?;
+        let fresh = !data_dir.join("config.toml").exists();
+        let mut config = Config::load_or_create(data_dir)?;
+        if fresh && !name.trim().is_empty() {
+            config.name = name.trim().to_string();
+            config.save(data_dir)?;
+        }
+        if config.downloads.is_none() {
+            config.downloads = Some(downloads.to_path_buf());
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("ic-core")
+            .enable_all()
+            .build()?;
+        let mut opts = NodeOptions::new(data_dir.to_path_buf(), config, Box::new(PlainKeys));
+        adjust(&mut opts);
+        let node = rt.block_on(Node::start(opts))?;
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        node.set_clipboard_backend(Arc::new(AppClipboard(tx.clone())));
+        node.set_audio_backend(Arc::new(ic_audio::CpalAudio::new()));
+        let mut sub = node.subscribe();
+        rt.spawn(async move {
+            loop {
+                match sub.recv().await {
+                    Ok(ev) => {
+                        if tx.send(AppEvent::Node(ev)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(RecvError::Lagged(n)) => debug!("app missed {n} events"),
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        });
+        info!("core started for the app");
+        Ok(Bridge { rt, node, events: Mutex::new(rx) })
+    }
+
+    /// `IpcRequest` JSON in, `IpcReply` JSON out.
+    pub fn request_json(&self, json: &str) -> String {
+        let reply = match serde_json::from_str::<IpcRequest>(json) {
+            Ok(req) => self.rt.block_on(self.node.request(req)),
+            Err(e) => IpcReply::Error(format!("bad request: {e}")),
+        };
+        to_json(&reply)
+    }
+
+    /// The next event, or `None` after `wait`.
+    pub fn next_event(&self, wait: Duration) -> Option<AppEvent> {
+        let mut rx = self.events.lock().unwrap();
+        self.rt.block_on(async { tokio::time::timeout(wait, rx.recv()).await.ok().flatten() })
+    }
+
+    /// Text the user copied on the phone.
+    pub fn local_copy(&self, text: String) {
+        let node = self.node.clone();
+        self.rt.spawn(async move { node.local_clipboard_changed(text).await });
+    }
+
+    /// The phone's state as JSON (`DeviceState`): locked, battery, earbuds...
+    pub fn set_state_json(&self, json: &str) -> Result<()> {
+        let state: DeviceState = serde_json::from_str(json)?;
+        let _rt = self.rt.enter();
+        self.node.set_local_state(state);
+        Ok(())
+    }
+
+    /// Sends files the app opened: JSON `[[fd, "name"], ...]`. Takes
+    /// ownership of the file descriptors and closes them when done.
+    pub fn send_files_json(&self, device: &str, files_json: &str) -> String {
+        let reply = match serde_json::from_str::<Vec<(i32, String)>>(files_json) {
+            Ok(files) => match self.send_fds(device, files) {
+                Ok(transfer_id) => IpcReply::TransferStarted { transfer_id },
+                Err(e) => IpcReply::Error(format!("{e:#}")),
+            },
+            Err(e) => IpcReply::Error(format!("bad file list: {e}")),
+        };
+        to_json(&reply)
+    }
+
+    #[cfg(unix)]
+    fn send_fds(&self, device: &str, files: Vec<(i32, String)>) -> Result<u64> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: the app detached these descriptors and hands them to us.
+        let open: Vec<std::fs::File> =
+            files.iter().map(|(fd, _)| unsafe { std::fs::File::from_raw_fd(*fd) }).collect();
+        let named = files
+            .into_iter()
+            .map(|(fd, name)| (std::path::PathBuf::from(format!("/proc/self/fd/{fd}")), name))
+            .collect();
+        self.rt.block_on(self.node.send_named_files(device, named, Box::new(open)))
+    }
+
+    #[cfg(not(unix))]
+    fn send_fds(&self, _device: &str, _files: Vec<(i32, String)>) -> Result<u64> {
+        Err(anyhow!("sending by file descriptor needs Android or Linux"))
+    }
+
+    /// Disconnects from every device and stops.
+    pub fn stop(&self) {
+        self.rt.block_on(self.node.shutdown());
+    }
+}
+
+fn to_json<T: Serialize>(v: &T) -> String {
+    serde_json::to_string(v).unwrap_or_else(|e| format!("{{\"Error\":\"couldn't encode the reply: {e}\"}}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_shapes_the_app_relies_on() {
+        assert_eq!(serde_json::from_str::<IpcRequest>("\"Status\"").unwrap(), IpcRequest::Status);
+        assert_eq!(
+            serde_json::from_str::<IpcRequest>(r#"{"Pair":{"target":"Desk"}}"#).unwrap(),
+            IpcRequest::Pair { target: "Desk".into() }
+        );
+        assert_eq!(to_json(&IpcReply::Ok), "\"Ok\"");
+        assert_eq!(to_json(&AppEvent::SetClipboard("hi".into())), r#"{"set_clipboard":"hi"}"#);
+        let ev = AppEvent::Node(NodeEvent::DeviceLost { id: "ab".into() });
+        assert_eq!(to_json(&ev), r#"{"node":{"DeviceLost":{"id":"ab"}}}"#);
+    }
+
+    #[test]
+    fn starts_answers_and_stops() {
+        let dir = std::env::temp_dir().join(format!("ic-android-{}", std::process::id()));
+        let b = Bridge::start_with(&dir.join("data"), &dir.join("Download"), "Test Phone", |o| {
+            o.bind_ip = std::net::Ipv4Addr::LOCALHOST;
+            o.config.port = 0;
+            o.config.discovery = false;
+        })
+        .unwrap();
+        let status = b.request_json("\"Status\"");
+        assert!(status.contains("\"Test Phone\""), "{status}");
+        assert!(b.request_json("{\"Nope\":1}").starts_with("{\"Error\""));
+        assert!(b.next_event(Duration::from_millis(10)).is_none());
+        b.set_state_json(
+            r#"{"locked":false,"screen_on":true,"battery":80,"charging":false,"headphones":true}"#,
+        )
+        .unwrap();
+        assert!(b.set_state_json("{}").is_err());
+        let sound = b.request_json("\"SoundStatus\"");
+        assert!(sound.contains("\"follow\":true"), "{sound}");
+        b.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

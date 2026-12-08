@@ -68,6 +68,27 @@ fn start_clipboard(node: &Node) {
     }
 }
 
+/// Sound in and out, and this PC's state (headphones, battery, locked) for
+/// the paired devices, checked every few seconds.
+#[cfg(windows)]
+fn start_audio_and_state(node: &Node) {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let mute = Arc::new(ic_platform_windows::sound::SpeakerMute::default());
+    let audio = ic_audio::CpalAudio::new().with_mute(move |on| mute.set(on));
+    node.set_audio_backend(Arc::new(audio));
+    let node = node.clone();
+    tokio::spawn(async move {
+        loop {
+            if let Ok(state) = tokio::task::spawn_blocking(ic_platform_windows::state::local_state).await {
+                node.set_local_state(state);
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    });
+}
+
 /// Starts everything and serves local clients in the background. Fails with
 /// [`AlreadyRunning`] if another core owns `ipc_name`.
 pub async fn start(settings: Settings, ipc_name: &str) -> Result<Node> {
@@ -107,6 +128,8 @@ pub async fn start(settings: Settings, ipc_name: &str) -> Result<Node> {
     let node = Node::start(node_opts).await?;
     #[cfg(windows)]
     start_clipboard(&node);
+    #[cfg(windows)]
+    start_audio_and_state(&node);
     tokio::spawn(listener.serve(node.clone()));
     Ok(node)
 }

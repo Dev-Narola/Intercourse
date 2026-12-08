@@ -1,0 +1,13 @@
+[package]
+name = "ic-audio"
+description = "Intercourse sound I/O through cpal (WASAPI loopback, AAudio, ALSA)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ic-core.workspace = true
+ic-proto.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+cpal.workspace = true

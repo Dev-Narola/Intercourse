@@ -2,6 +2,8 @@
 //! paired devices and their permissions, pairing, discovery and the secure
 //! session to every online paired device.
 
+mod api;
+pub mod audio;
 pub mod config;
 pub mod identity;
 pub mod node;

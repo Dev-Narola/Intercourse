@@ -25,6 +25,8 @@ pub struct Config {
     /// Where received files go. Default: `Downloads/Intercourse` in the user's home.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub downloads: Option<PathBuf>,
+    /// Send this device's sound to whichever paired device has earbuds connected.
+    pub sound_follow: bool,
 }
 
 impl Default for Config {
@@ -36,6 +38,7 @@ impl Default for Config {
             discovery: true,
             clipboard: true,
             downloads: None,
+            sound_follow: true,
         }
     }
 }

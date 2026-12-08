@@ -77,7 +77,7 @@ pub(crate) struct Inner {
     pub(crate) identity: Identity,
     me: RwLock<DeviceInfo>,
     data_dir: PathBuf,
-    config: Mutex<Config>,
+    pub(crate) config: Mutex<Config>,
     pub(crate) endpoint: quinn::Endpoint,
     port: u16,
     // Lock order when holding more than one: trust → peers → pairs.
@@ -92,6 +92,7 @@ pub(crate) struct Inner {
     clip: Mutex<ClipSync>,
     clip_backend: RwLock<Option<Arc<dyn ClipboardBackend>>>,
     pub(crate) transfers: Mutex<crate::transfers::Transfers>,
+    pub(crate) audio: Mutex<crate::audio::AudioState>,
 }
 
 pub(crate) struct PendingPair {
@@ -201,6 +202,7 @@ impl Node {
                 clip: Mutex::new(ClipSync::new()),
                 clip_backend: RwLock::new(None),
                 transfers: Mutex::new(Default::default()),
+                audio: Mutex::new(Default::default()),
                 shutdown,
             }),
         };
@@ -379,6 +381,12 @@ impl Node {
         peers.get(id).and_then(|p| p.session.as_ref().filter(|s| s.alive()).map(|s| s.conn.clone()))
     }
 
+    /// The control-message queue of an online peer (for sending from non-async code).
+    pub(crate) fn session_tx(&self, id: &str) -> Option<mpsc::Sender<Msg>> {
+        let peers = self.inner.peers.lock().unwrap();
+        peers.get(id).and_then(|p| p.session.as_ref().filter(|s| s.alive()).map(|s| s.tx.clone()))
+    }
+
     pub(crate) fn peer_name(&self, id: &str) -> String {
         if let Some(p) = self.inner.peers.lock().unwrap().get(id) {
             return p.info.name.clone();
@@ -474,6 +482,7 @@ impl Node {
     }
 
     pub async fn shutdown(&self) {
+        self.audio_shutdown();
         let _ = self.inner.shutdown.send(true);
         self.inner.endpoint.close(close::NORMAL, b"bye");
         let _ = timeout(Duration::from_secs(2), self.inner.endpoint.wait_idle()).await;
@@ -542,6 +551,7 @@ impl Node {
         if let Some(d) = removed {
             info!("unpaired {}", d.name);
             self.transfers_peer_gone(id);
+            self.audio_peer_gone(id);
             self.emit(NodeEvent::Unpaired { id: d.id, name: d.name });
         }
     }
@@ -675,7 +685,16 @@ impl Node {
         }
         tokio::spawn(write_loop(send, rx));
         tokio::spawn(self.clone().uni_loop(id.clone(), conn.clone()));
+        tokio::spawn(self.clone().datagram_loop(id.clone(), conn.clone()));
         tokio::spawn(self.clone().read_loop(id.clone(), sid, recv, conn));
+        let state = self.inner.audio.lock().unwrap().local_state.clone();
+        if let Some(state) = state {
+            let node = self.clone();
+            let peer = id.clone();
+            tokio::spawn(async move {
+                let _ = node.send(&peer, Msg::State(state)).await;
+            });
+        }
         if !was_online {
             info!("{} is online ({addr})", info.name);
             self.emit(NodeEvent::DeviceOnline { id, name: info.name });
@@ -724,7 +743,11 @@ impl Node {
                 if let Some(p) = self.inner.peers.lock().unwrap().get_mut(id) {
                     p.state = Some(state.clone());
                 }
+                self.on_peer_state(id, &state);
                 self.emit(NodeEvent::DeviceState { id: id.to_string(), state });
+            }
+            m @ (Msg::AudioStart { .. } | Msg::AudioStop { .. } | Msg::AudioWant { .. }) => {
+                self.on_audio_msg(id, m)
             }
             Msg::Unpair => self.forget(id),
             Msg::Clip(clip) => self.on_remote_clip(id, clip),
@@ -767,6 +790,7 @@ impl Node {
         if let Some(name) = name {
             info!("{name} went offline");
             self.transfers_peer_gone(id);
+            self.audio_peer_gone(id);
             self.emit(NodeEvent::DeviceOffline { id: id.to_string(), name });
         }
     }
@@ -848,6 +872,7 @@ impl Node {
                 }
             }
             self.expire_discovered(now);
+            self.audio_tick();
         }
     }
 

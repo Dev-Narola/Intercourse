@@ -1,0 +1,173 @@
+//! The JNI surface, matching this Kotlin declaration:
+//!
+//! ```kotlin
+//! package app.intercourse
+//! object Native {
+//!     init { System.loadLibrary("intercourse_android") }
+//!     @JvmStatic external fun start(dataDir: String, downloadsDir: String, deviceName: String): String?
+//!     @JvmStatic external fun request(json: String): String
+//!     @JvmStatic external fun nextEvent(timeoutMs: Int): String?
+//!     @JvmStatic external fun localCopy(text: String)
+//!     @JvmStatic external fun sendFiles(device: String, filesJson: String): String
+//!     @JvmStatic external fun setState(json: String): String?
+//!     @JvmStatic external fun stop()
+//! }
+//! ```
+//!
+//! Every entry point catches panics, so a bug in the core can't take the app down
+//! through JNI.
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{anyhow, Result};
+use jni::objects::{JClass, JString};
+use jni::sys::{jint, jstring};
+use jni::JNIEnv;
+
+use crate::{logging, Bridge};
+
+static BRIDGE: Mutex<Option<Arc<Bridge>>> = Mutex::new(None);
+
+fn bridge() -> Result<Arc<Bridge>> {
+    BRIDGE.lock().unwrap().clone().ok_or_else(|| anyhow!("Intercourse isn't started"))
+}
+
+fn guard<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err(anyhow!("the core crashed (see the log)")))
+}
+
+fn read(env: &mut JNIEnv, s: &JString) -> Result<String> {
+    Ok(env.get_string(s)?.into())
+}
+
+fn to_java(env: &mut JNIEnv, s: &str) -> jstring {
+    env.new_string(s).map(|j| j.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+fn error_json(e: &anyhow::Error) -> String {
+    serde_json::json!({ "Error": format!("{e:#}") }).to_string()
+}
+
+/// Null when running (or already running), else the error message.
+#[no_mangle]
+pub extern "system" fn Java_app_intercourse_Native_start<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    data_dir: JString<'l>,
+    downloads: JString<'l>,
+    name: JString<'l>,
+) -> jstring {
+    let result = guard(|| {
+        let (data_dir, downloads, name) =
+            (read(&mut env, &data_dir)?, read(&mut env, &downloads)?, read(&mut env, &name)?);
+        let mut slot = BRIDGE.lock().unwrap();
+        if slot.is_none() {
+            logging::init(Path::new(&data_dir));
+            *slot = Some(Arc::new(Bridge::start(Path::new(&data_dir), Path::new(&downloads), &name)?));
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => std::ptr::null_mut(),
+        Err(e) => {
+            tracing::error!("start failed: {e:#}");
+            to_java(&mut env, &format!("{e:#}"))
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_intercourse_Native_request<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    json: JString<'l>,
+) -> jstring {
+    let reply = guard(|| {
+        let json = read(&mut env, &json)?;
+        Ok(bridge()?.request_json(&json))
+    })
+    .unwrap_or_else(|e| error_json(&e));
+    to_java(&mut env, &reply)
+}
+
+/// The next event as JSON, or null after `timeout_ms` (or if not started).
+#[no_mangle]
+pub extern "system" fn Java_app_intercourse_Native_nextEvent<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    timeout_ms: jint,
+) -> jstring {
+    let event = guard(|| {
+        let b = bridge()?;
+        let wait = Duration::from_millis(timeout_ms.max(0) as u64);
+        Ok(b.next_event(wait).map(|e| serde_json::to_string(&e)).transpose()?)
+    });
+    match event {
+        Ok(Some(json)) => to_java(&mut env, &json),
+        Ok(None) => std::ptr::null_mut(),
+        Err(_) => {
+            // Not started (or stopping): don't spin.
+            std::thread::sleep(Duration::from_millis(timeout_ms.clamp(0, 1000) as u64));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_intercourse_Native_localCopy<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    text: JString<'l>,
+) {
+    let _ = guard(|| {
+        let text = read(&mut env, &text)?;
+        bridge()?.local_copy(text);
+        Ok(())
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_intercourse_Native_sendFiles<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    device: JString<'l>,
+    files_json: JString<'l>,
+) -> jstring {
+    let reply = guard(|| {
+        let (device, files) = (read(&mut env, &device)?, read(&mut env, &files_json)?);
+        Ok(bridge()?.send_files_json(&device, &files))
+    })
+    .unwrap_or_else(|e| error_json(&e));
+    to_java(&mut env, &reply)
+}
+
+/// The phone's state as `DeviceState` JSON. Null on success, else the error.
+#[no_mangle]
+pub extern "system" fn Java_app_intercourse_Native_setState<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    json: JString<'l>,
+) -> jstring {
+    let result = guard(|| {
+        let json = read(&mut env, &json)?;
+        bridge()?.set_state_json(&json)
+    });
+    match result {
+        Ok(()) => std::ptr::null_mut(),
+        Err(e) => to_java(&mut env, &format!("{e:#}")),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_app_intercourse_Native_stop<'l>(_env: JNIEnv<'l>, _class: JClass<'l>) {
+    let _ = guard(|| {
+        let b = BRIDGE.lock().unwrap().take();
+        if let Some(b) = b {
+            b.stop();
+        }
+        Ok(())
+    });
+}
