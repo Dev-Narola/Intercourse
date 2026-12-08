@@ -73,9 +73,62 @@ pub struct TrayState {
     pub sound_from: Vec<String>,
     /// Names of devices whose camera is open here.
     pub camera_from: Vec<String>,
+    /// This PC's device id (as in `row`).
+    pub this_id: String,
+    /// One mouse and keyboard: device ids left to right, this PC included.
+    pub row: Vec<String>,
+    /// Name of the device this PC's mouse and keyboard work now.
+    pub controlling: Option<String>,
+    /// Name of the device whose mouse and keyboard work this PC now.
+    pub controlled_by: Option<String>,
+}
+
+/// Where a device sits for the mouse and keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Left,
+    Right,
+    Off,
+}
+
+/// `row` with `dev` moved right next to `this`, on that side (or taken out).
+pub fn row_with(row: &[String], this: &str, dev: &str, place: Place) -> Vec<String> {
+    let mut out: Vec<String> = row.iter().filter(|d| *d != dev).cloned().collect();
+    if !out.iter().any(|d| d == this) {
+        out.push(this.to_string());
+    }
+    let at = out.iter().position(|d| d == this).unwrap_or(0);
+    match place {
+        Place::Left => out.insert(at, dev.to_string()),
+        Place::Right => out.insert(at + 1, dev.to_string()),
+        Place::Off => {}
+    }
+    out
 }
 
 impl TrayState {
+    fn place_of(&self, id: &str) -> Place {
+        let me = self.row.iter().position(|d| *d == self.this_id);
+        match (self.row.iter().position(|d| d == id), me) {
+            (Some(i), Some(m)) if i < m => Place::Left,
+            (Some(_), Some(_)) => Place::Right,
+            _ => Place::Off,
+        }
+    }
+
+    /// "Pixel · This PC · Laptop", or `None` while no device is placed.
+    fn row_line(&self) -> Option<String> {
+        if self.row.len() < 2 {
+            return None;
+        }
+        let names: Vec<&str> = self
+            .row
+            .iter()
+            .map(|id| if *id == self.this_id { "This PC" } else { self.name_of(id).unwrap_or("?") })
+            .collect();
+        Some(names.join("  \u{00B7}  "))
+    }
+
     fn online(&self) -> Vec<&TrayDevice> {
         self.paired.iter().filter(|d| d.online).collect()
     }
@@ -105,6 +158,9 @@ impl TrayState {
         if !self.camera_from.is_empty() {
             tip.push_str(&format!("\nCamera from {}", self.camera_from.join(", ")));
         }
+        if let Some(name) = &self.controlling {
+            tip.push_str(&format!("\nMouse and keyboard on {name}"));
+        }
         tip
     }
 }
@@ -124,6 +180,8 @@ pub enum TrayAction {
     SetSoundFollow(bool),
     /// Show a phone's camera (and play its mic) on this PC.
     OpenCamera(String),
+    /// Where the devices sit for the mouse and keyboard (ids, left to right).
+    SetRow(Vec<String>),
     Quit,
 }
 
@@ -585,6 +643,9 @@ impl Menu {
             let text = format!("Camera from {} is on", s.camera_from.join(", "));
             insert(root, &text, 0, std::ptr::null_mut(), GRAY);
         }
+        if !s.paired.is_empty() {
+            self.mouse_and_keyboard(root, s);
+        }
         fill_nearby(nearby);
         insert(root, "Add a Device", 0, nearby, PLAIN);
         separator(root);
@@ -596,6 +657,39 @@ impl Menu {
         self.add(root, "Open Received Files", Cmd::Do(TrayAction::OpenDownloads), PLAIN);
         separator(root);
         self.add(root, "Quit Intercourse", Cmd::Do(TrayAction::Quit), PLAIN);
+    }
+
+    /// "Mouse and Keyboard ▸ Pixel ▸ Left of This PC / Right of This PC / Not Used".
+    unsafe fn mouse_and_keyboard(&mut self, root: HMENU, s: &TrayState) {
+        let null = std::ptr::null_mut();
+        let sub = CreatePopupMenu();
+        match s.row_line() {
+            Some(line) => insert(sub, &line, 0, null, GRAY),
+            None => insert(sub, "Put a device beside this PC", 0, null, GRAY),
+        }
+        separator(sub);
+        let places =
+            [("Left of This PC", Place::Left), ("Right of This PC", Place::Right), ("Not Used", Place::Off)];
+        for d in &s.paired {
+            let now = s.place_of(&d.id);
+            let dsub = CreatePopupMenu();
+            for (text, place) in places {
+                let row = row_with(&s.row, &s.this_id, &d.id, place);
+                let look = Look { checked: now == place, radio: true, ..PLAIN };
+                self.add(dsub, text, Cmd::Do(TrayAction::SetRow(row)), look);
+            }
+            insert(sub, &d.name, 0, dsub, PLAIN);
+        }
+        separator(sub);
+        insert(sub, "Push the pointer past the screen edge to move over", 0, null, GRAY);
+        insert(sub, "Ctrl+Alt+Shift+\u{2190} / \u{2192} also moves; +H comes back", 0, null, GRAY);
+        insert(root, "Mouse and Keyboard", 0, sub, PLAIN);
+        if let Some(name) = &s.controlling {
+            insert(root, &format!("Mouse and keyboard on {name}"), 0, null, GRAY);
+        }
+        if let Some(name) = &s.controlled_by {
+            insert(root, &format!("{name} is using this PC"), 0, null, GRAY);
+        }
     }
 }
 
@@ -680,6 +774,27 @@ mod tests {
 
     fn dev(name: &str, online: bool) -> TrayDevice {
         TrayDevice { id: name.to_lowercase(), name: name.into(), kind: "Android".into(), online }
+    }
+
+    #[test]
+    fn devices_go_beside_this_pc() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(row_with(&[], "me", "pixel", Place::Left), ids(&["pixel", "me"]));
+        let row = ids(&["pixel", "me"]);
+        assert_eq!(row_with(&row, "me", "laptop", Place::Right), ids(&["pixel", "me", "laptop"]));
+        assert_eq!(row_with(&row, "me", "pixel", Place::Right), ids(&["me", "pixel"]));
+        assert_eq!(row_with(&row, "me", "pixel", Place::Off), ids(&["me"]));
+        let row = ids(&["tab", "pixel", "me"]);
+        assert_eq!(row_with(&row, "me", "tab", Place::Left), ids(&["pixel", "tab", "me"]));
+
+        let mut s = TrayState { this_id: "me".into(), ..Default::default() };
+        s.paired = vec![dev("Pixel", true), dev("Laptop", true)];
+        assert_eq!(s.row_line(), None);
+        assert_eq!(s.place_of("pixel"), Place::Off);
+        s.row = ids(&["pixel", "me", "laptop"]);
+        assert_eq!(s.place_of("pixel"), Place::Left);
+        assert_eq!(s.place_of("laptop"), Place::Right);
+        assert_eq!(s.row_line().unwrap(), "Pixel  \u{00B7}  This PC  \u{00B7}  Laptop");
     }
 
     #[test]

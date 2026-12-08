@@ -36,5 +36,11 @@ object Native {
      */
     @JvmStatic external fun videoFrame(buffer: ByteBuffer, offset: Int, size: Int, ptsUs: Long, flags: Int, rotation: Int): Boolean
 
+    /**
+     * Whether a PC's mouse and keyboard can work this phone: null when the
+     * accessibility service runs, else why not, for the PC to show ("" = it's off).
+     */
+    @JvmStatic external fun setControlReady(whyNot: String?)
+
     @JvmStatic external fun stop()
 }

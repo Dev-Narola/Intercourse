@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="control_summary">Use your PC\'s mouse and keyboard on this phone</string>
+    <string name="control_description">When you move your PC\'s pointer onto this phone, Intercourse shows it here, turns clicks into taps, drags and the wheel into swipes, and types what you type. It acts only while a PC you paired and allowed is in control, and nothing it sees leaves your devices.</string>
+</resources>

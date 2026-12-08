@@ -11,6 +11,8 @@
 //! - `setState(json)` reports the phone's state (`DeviceState` as JSON), such as
 //!   earbuds connecting, so PC sound can follow them;
 //! - `setCameraSource(on)` says whether this phone has a camera to share;
+//! - `setControlReady(whyNot)` says whether the app's accessibility service
+//!   can take a PC's mouse and keyboard (`{"input": ...}` events);
 //! - `videoFrame(buffer, offset, size, ptsUs, flags, rotation)` passes one
 //!   output buffer of the app's H.264 encoder (`MediaCodec`) to the PC that
 //!   watches the camera (after `CameraStarted`, see [`Bridge::video_buffer`]);
@@ -34,16 +36,17 @@ use anyhow::{anyhow, Result};
 use ic_clipboard::ClipboardBackend;
 use ic_core::config::Config;
 use ic_core::identity::PlainKeys;
+use ic_core::input::InputInjector;
 use ic_core::{Node, NodeOptions};
 use ic_proto::ipc::{IpcReply, IpcRequest, NodeEvent};
-use ic_proto::DeviceState;
+use ic_proto::{DeviceState, InputEvent};
 use serde::Serialize;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 use tracing::{debug, info};
 
 /// Something for the app to handle, sent to Kotlin as JSON:
-/// `{"node": {...}}` or `{"set_clipboard": "text"}`.
+/// `{"node": {...}}`, `{"set_clipboard": "text"}` or `{"input": {...}}`.
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AppEvent {
@@ -51,6 +54,9 @@ pub enum AppEvent {
     Node(NodeEvent),
     /// Text copied on another device: put it on this phone's clipboard.
     SetClipboard(String),
+    /// A PC's mouse or keyboard working this phone: for the app's
+    /// accessibility service (`{"input":{"Move":{"x":10,"y":20}}}`).
+    Input(InputEvent),
 }
 
 /// Received text goes to the app, which owns the Android clipboard.
@@ -62,12 +68,37 @@ impl ClipboardBackend for AppClipboard {
     }
 }
 
+/// Until the user turns the accessibility service on, PCs are told how.
+const CONTROL_OFF: &str = "Turn on Intercourse in the phone's Accessibility settings first.";
+
+/// A PC's mouse and keyboard go to the app, whose accessibility service
+/// moves a pointer, taps and types.
+struct AppInjector {
+    tx: mpsc::UnboundedSender<AppEvent>,
+    /// Why the app can't take input now, if it can't.
+    not_ready: Mutex<Option<String>>,
+}
+
+impl InputInjector for AppInjector {
+    fn ready(&self) -> Result<()> {
+        match self.not_ready.lock().unwrap().as_deref() {
+            Some(why) => Err(anyhow!("{why}")),
+            None => Ok(()),
+        }
+    }
+
+    fn inject(&self, ev: &InputEvent) {
+        let _ = self.tx.send(AppEvent::Input(ev.clone()));
+    }
+}
+
 /// A running core.
 pub struct Bridge {
     rt: tokio::runtime::Runtime,
     node: Node,
     events: Mutex<mpsc::UnboundedReceiver<AppEvent>>,
     video: Mutex<H264Frames>,
+    injector: Arc<AppInjector>,
 }
 
 /// `MediaCodec.BufferInfo` flags.
@@ -140,6 +171,9 @@ impl Bridge {
         let (tx, rx) = mpsc::unbounded_channel();
         node.set_clipboard_backend(Arc::new(AppClipboard(tx.clone())));
         node.set_audio_backend(Arc::new(ic_audio::CpalAudio::new()));
+        let injector =
+            Arc::new(AppInjector { tx: tx.clone(), not_ready: Mutex::new(Some(CONTROL_OFF.into())) });
+        node.set_input_injector(injector.clone());
         let mut sub = node.subscribe();
         rt.spawn(async move {
             loop {
@@ -155,7 +189,15 @@ impl Bridge {
             }
         });
         info!("core started for the app");
-        Ok(Bridge { rt, node, events: Mutex::new(rx), video: Mutex::default() })
+        Ok(Bridge { rt, node, events: Mutex::new(rx), video: Mutex::default(), injector })
+    }
+
+    /// Whether the app's accessibility service can take a PC's mouse and
+    /// keyboard: `None` when it can, else why not (told to the PC); an empty
+    /// reason means the service is off.
+    pub fn set_control_ready(&self, why_not: Option<String>) {
+        let why_not = why_not.map(|w| if w.trim().is_empty() { CONTROL_OFF.to_string() } else { w });
+        *self.injector.not_ready.lock().unwrap() = why_not;
     }
 
     /// Whether this phone has a camera to share with the PCs.
@@ -259,6 +301,34 @@ mod tests {
         assert_eq!(to_json(&AppEvent::SetClipboard("hi".into())), r#"{"set_clipboard":"hi"}"#);
         let ev = AppEvent::Node(NodeEvent::DeviceLost { id: "ab".into() });
         assert_eq!(to_json(&ev), r#"{"node":{"DeviceLost":{"id":"ab"}}}"#);
+        // What Control.kt reads.
+        let mv = AppEvent::Input(InputEvent::Move { x: 10, y: 20 });
+        assert_eq!(to_json(&mv), r#"{"input":{"Move":{"x":10,"y":20}}}"#);
+        assert_eq!(to_json(&AppEvent::Input(InputEvent::Leave)), r#"{"input":"Leave"}"#);
+        let click = AppEvent::Input(InputEvent::Button { button: ic_proto::MouseButton::Left, down: true });
+        assert_eq!(to_json(&click), r#"{"input":{"Button":{"button":"Left","down":true}}}"#);
+        let wheel = AppEvent::Input(InputEvent::Wheel { dx: 0, dy: -120 });
+        assert_eq!(to_json(&wheel), r#"{"input":{"Wheel":{"dx":0,"dy":-120}}}"#);
+        assert_eq!(
+            serde_json::from_str::<IpcRequest>(
+                r#"{"SetScreen":{"screen":{"width":1080,"height":2400,"scale_pct":275}}}"#
+            )
+            .unwrap(),
+            IpcRequest::SetScreen {
+                screen: ic_proto::ScreenInfo { width: 1080, height: 2400, scale_pct: 275 }
+            }
+        );
+    }
+
+    #[test]
+    fn control_waits_for_the_accessibility_service() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let i = AppInjector { tx, not_ready: Mutex::new(Some(CONTROL_OFF.into())) };
+        assert!(i.ready().unwrap_err().to_string().contains("Accessibility"));
+        *i.not_ready.lock().unwrap() = None;
+        assert!(i.ready().is_ok());
+        i.inject(&InputEvent::Enter { x: 1, y: 2 });
+        assert_eq!(rx.try_recv().unwrap(), AppEvent::Input(InputEvent::Enter { x: 1, y: 2 }));
     }
 
     #[test]

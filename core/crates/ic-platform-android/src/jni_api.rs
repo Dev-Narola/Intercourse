@@ -12,6 +12,7 @@
 //!     @JvmStatic external fun setState(json: String): String?
 //!     @JvmStatic external fun setCameraSource(on: Boolean)
 //!     @JvmStatic external fun videoFrame(buffer: ByteBuffer, offset: Int, size: Int, ptsUs: Long, flags: Int, rotation: Int): Boolean
+//!     @JvmStatic external fun setControlReady(whyNot: String?)
 //!     @JvmStatic external fun stop()
 //! }
 //! ```
@@ -206,6 +207,21 @@ pub extern "system" fn Java_app_intercourse_Native_videoFrame<'l>(
     } else {
         JNI_FALSE
     }
+}
+
+/// Null: the accessibility service takes a PC's mouse and keyboard now.
+/// Else why it can't, for the PC to show ("" = the service is off).
+#[no_mangle]
+pub extern "system" fn Java_app_intercourse_Native_setControlReady<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    why_not: JString<'l>,
+) {
+    let _ = guard(|| {
+        let why_not = if why_not.is_null() { None } else { Some(read(&mut env, &why_not)?) };
+        bridge()?.set_control_ready(why_not);
+        Ok(())
+    });
 }
 
 #[no_mangle]

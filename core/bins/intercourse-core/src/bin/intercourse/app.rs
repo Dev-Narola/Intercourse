@@ -219,8 +219,14 @@ impl App {
                 .map(|d| d.info.name.clone())
                 .unwrap_or_else(|| id.clone())
         };
+        let me = self.node.me();
+        let control = self.node.control_info();
         self.tray.set_state(TrayState {
-            this_device: self.node.me().name,
+            this_device: me.name,
+            this_id: me.id,
+            row: control.row,
+            controlling: control.controlling.as_ref().map(name_of),
+            controlled_by: control.controlled_by.as_ref().map(name_of),
             paired: devices.iter().filter(|d| d.paired).map(tray_device).collect(),
             nearby: devices.iter().filter(|d| !d.paired).map(tray_device).collect(),
             clipboard: self.node.clipboard_sync_enabled(),
@@ -320,6 +326,9 @@ impl App {
             }
             NodeEvent::DeviceOffline { id, .. } | NodeEvent::Unpaired { id, .. } => {
                 self.cameras.lock().unwrap().remove(&id);
+            }
+            NodeEvent::ControlNotice { message, .. } => {
+                self.tray.notify("Mouse and keyboard", &message, None)
             }
             _ => {}
         }
@@ -455,6 +464,12 @@ impl App {
                 if let Err(e) = self.open_camera(&id) {
                     self.tray.notify("Couldn't open the camera", &format!("{e:#}"), None);
                 }
+            }
+            TrayAction::SetRow(row) => {
+                if let Err(e) = self.node.set_layout(&row) {
+                    self.tray.notify("Couldn't place the device", &format!("{e:#}"), None);
+                }
+                self.refresh();
             }
             TrayAction::Quit => {}
         }

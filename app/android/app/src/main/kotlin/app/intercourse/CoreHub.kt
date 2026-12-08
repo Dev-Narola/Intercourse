@@ -28,6 +28,9 @@ object CoreHub {
 
     @Volatile private var started = false
 
+    /** Whether the core runs (Native calls other than start do nothing before). */
+    val running: Boolean get() = started
+
     /** Device id -> name, refreshed with the status notification. */
     @Volatile var names: Map<String, String> = emptyMap()
 
@@ -44,6 +47,8 @@ object CoreHub {
         if (err == null) {
             started = true
             Native.setCameraSource(app.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY))
+            Control.reportReady()
+            Control.reportScreen(app, force = true)
         } else {
             Log.e(TAG, "core didn't start: $err")
         }

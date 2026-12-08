@@ -5,6 +5,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.media.MediaScannerConnection
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -57,6 +58,12 @@ class CoreService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
 
+    /** Turned sideways (or folded): the PCs need the new screen size. */
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        Control.reportScreen(this)
+    }
+
     override fun onDestroy() {
         running = false
         phone.stop()
@@ -102,6 +109,10 @@ class CoreService : Service() {
         if (o.has("set_clipboard")) {
             val text = o.getString("set_clipboard")
             main.post { CoreHub.setClipboard(this, text) }
+            return
+        }
+        if (o.has("input")) {
+            Control.onInput(o.get("input"))
             return
         }
         val node = o.optJSONObject("node") ?: return

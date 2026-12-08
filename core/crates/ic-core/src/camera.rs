@@ -11,7 +11,7 @@
 //! If a viewer or the network falls behind, frames are dropped up to the next
 //! keyframe, and a keyframe is asked for, so the delay never builds up.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,9 @@ pub(crate) struct CameraState {
     /// This device's camera, while it is sending.
     source: Option<Source>,
     generation: u64,
+    /// Devices whose request the app was told about (`CameraWanted`) and
+    /// that hasn't ended: only those need a "stop" for the app.
+    asked: HashSet<String>,
 }
 
 struct Watch {
@@ -273,10 +276,13 @@ impl Node {
             // Asked to stop (or asked, then closed before the user answered):
             // the app stops the camera; the stream ends right away. The PC
             // knows, so no reply: a late one could end its next request.
-            let source = {
+            let (source, asked) = {
                 let mut c = self.inner.camera.lock().unwrap();
-                c.source.take_if(|s| s.peer == peer)
+                (c.source.take_if(|s| s.peer == peer), c.asked.remove(peer))
             };
+            if source.is_none() && !asked {
+                return; // refused, or already stopped here: nothing for the app
+            }
             info!("{name} closed this device's camera");
             self.emit(NodeEvent::CameraWanted { device: peer.to_string(), name, opts: None, ask: false });
             if source.is_some() {
@@ -304,6 +310,7 @@ impl Node {
             return refuse(format!("{me}'s camera is in use by {}.", self.peer_name(&other)));
         }
         info!("{name} wants this device's camera");
+        self.inner.camera.lock().unwrap().asked.insert(peer.to_string());
         self.emit(NodeEvent::CameraWanted {
             device: peer.to_string(),
             name,
@@ -372,6 +379,7 @@ impl Node {
         };
         let source = {
             let mut c = self.inner.camera.lock().unwrap();
+            c.asked.remove(&id);
             c.source.take_if(|s| s.peer == id)
         };
         let was_live = source.is_some();
@@ -403,8 +411,12 @@ impl Node {
             {
                 debug!("video stream to {} ended: {e}", self.peer_name(&peer));
                 let current = {
-                    let c = self.inner.camera.lock().unwrap();
-                    c.source.as_ref().is_some_and(|s| s.generation == generation)
+                    let mut c = self.inner.camera.lock().unwrap();
+                    let current = c.source.as_ref().is_some_and(|s| s.generation == generation);
+                    if current {
+                        c.asked.remove(&peer);
+                    }
+                    current
                 };
                 if current {
                     // The viewer is gone: let the app stop the camera.
@@ -450,7 +462,7 @@ impl Node {
 
     pub(crate) fn camera_peer_gone(&self, peer: &str) {
         let name = self.peer_name(peer);
-        let source = {
+        let (source, asked) = {
             let mut c = self.inner.camera.lock().unwrap();
             if let Some(w) = c.watching.get_mut(peer) {
                 w.started = None;
@@ -458,11 +470,14 @@ impl Node {
                     let _ = v.tx.try_send(CameraFeed::Stopped { message: format!("{name} disconnected.") });
                 }
             }
-            c.source.take_if(|s| s.peer == peer)
+            (c.source.take_if(|s| s.peer == peer), c.asked.remove(peer))
         };
+        // Also closes an "Allow?" question the PC can no longer use.
+        if source.is_some() || asked {
+            self.emit(NodeEvent::CameraWanted { device: peer.to_string(), name, opts: None, ask: false });
+        }
         if source.is_some() {
             drop(source);
-            self.emit(NodeEvent::CameraWanted { device: peer.to_string(), name, opts: None, ask: false });
             self.emit(NodeEvent::Camera { device: peer.to_string(), live: false, sending: true });
         }
     }

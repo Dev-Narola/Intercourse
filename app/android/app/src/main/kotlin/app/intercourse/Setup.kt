@@ -35,6 +35,16 @@ object Setup {
             "So your devices stay connected while the screen is off.",
             pm.isIgnoringBatteryOptimizations(a.packageName), "Allow",
         )
+        val restricted = if (Build.VERSION.SDK_INT >= 33) {
+            " If Android says it's restricted, open App info for Intercourse, tap ⋮ and allow restricted settings, then try again."
+        } else {
+            ""
+        }
+        out += item(
+            "control", "Mouse and Keyboard",
+            "So a PC's mouse and keyboard can work this phone: turn on Intercourse in Accessibility.$restricted",
+            Control.enabled(a), "Turn On",
+        )
         if (Build.MANUFACTURER.lowercase() in autostartBrands) {
             out += item(
                 "autostart", "Auto Launch",
@@ -64,6 +74,7 @@ object Setup {
                 val ask = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${a.packageName}"))
                 if (!open(a, ask)) open(a, Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
             }
+            "control" -> open(a, Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             "autostart" -> {
                 prefs.edit().putBoolean("autostart_seen", true).apply()
                 open(a, Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${a.packageName}")))
