@@ -1,5 +1,8 @@
 # Rust
 /core/target/
+
+# Packages made by tools\windows\package.ps1
+/dist/
 **/*.rs.bk
 
 # Flutter / Dart
