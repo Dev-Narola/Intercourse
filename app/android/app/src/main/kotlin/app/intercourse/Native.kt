@@ -1,5 +1,6 @@
 package app.intercourse
 
+import android.content.Context
 import java.nio.ByteBuffer
 
 /** The Rust core (`libintercourse_android.so`). See core/crates/ic-platform-android. */
@@ -9,7 +10,7 @@ object Native {
     }
 
     /** Starts the core once. Null when running, else why it couldn't start. */
-    @JvmStatic external fun start(dataDir: String, downloadsDir: String, deviceName: String): String?
+    @JvmStatic external fun start(context: Context, dataDir: String, downloadsDir: String, deviceName: String): String?
 
     /** `IpcRequest` JSON in, `IpcReply` JSON out. May wait on the network: never call on the main thread. */
     @JvmStatic external fun request(json: String): String

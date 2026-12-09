@@ -44,7 +44,7 @@ object CoreHub {
         if (started) return null
         val app = ctx.applicationContext
         val data = File(app.filesDir, "core").apply { mkdirs() }
-        val err = Native.start(data.absolutePath, downloadsDir(app).absolutePath, deviceName(app))
+        val err = Native.start(app, data.absolutePath, downloadsDir(app).absolutePath, deviceName(app))
         if (err == null) {
             started = true
             Native.setCameraSource(app.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY))

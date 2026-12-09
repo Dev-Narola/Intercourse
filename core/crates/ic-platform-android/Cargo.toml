@@ -21,3 +21,5 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync", "macros"] }
 jni = { version = "0.21", default-features = false }
+# Lets the audio library reach Android (it reads the Context shared at start).
+ndk-context = "0.1"

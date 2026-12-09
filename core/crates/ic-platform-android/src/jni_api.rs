@@ -4,7 +4,7 @@
 //! package app.intercourse
 //! object Native {
 //!     init { System.loadLibrary("intercourse_android") }
-//!     @JvmStatic external fun start(dataDir: String, downloadsDir: String, deviceName: String): String?
+//!     @JvmStatic external fun start(context: Context, dataDir: String, downloadsDir: String, deviceName: String): String?
 //!     @JvmStatic external fun request(json: String): String
 //!     @JvmStatic external fun nextEvent(timeoutMs: Int): String?
 //!     @JvmStatic external fun localCopy(text: String)
@@ -27,18 +27,41 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 use ic_proto::ipc::CameraFeed;
-use jni::objects::{JByteBuffer, JClass, JString};
+use jni::objects::{GlobalRef, JByteBuffer, JClass, JObject, JString};
 use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 
 use crate::{feed_bytes, logging, Bridge};
 
 static BRIDGE: Mutex<Option<Arc<Bridge>>> = Mutex::new(None);
+
+/// The app's `Context`, kept for as long as the process lives.
+static APP_CONTEXT: OnceLock<GlobalRef> = OnceLock::new();
+
+/// Lends the app's `Context` to libraries that call into Android on their own:
+/// the audio output asks the `AudioManager` for its buffer sizes, and panics
+/// (so no sound plays) when nobody shared a context. Called with `BRIDGE` held,
+/// so it runs once.
+fn share_app_context(env: &mut JNIEnv, context: &JObject) -> Result<()> {
+    if APP_CONTEXT.get().is_some() {
+        return Ok(());
+    }
+    let global = env.new_global_ref(context)?;
+    let vm = env.get_java_vm()?;
+    // SAFETY: the VM pointer is valid for the life of the process, and the global
+    // reference lives in a static, so it outlives every use; the check above
+    // (under the BRIDGE lock) keeps this to one call.
+    unsafe {
+        ndk_context::initialize_android_context(vm.get_java_vm_pointer().cast(), global.as_obj().as_raw().cast());
+    }
+    let _ = APP_CONTEXT.set(global);
+    Ok(())
+}
 
 fn bridge() -> Result<Arc<Bridge>> {
     BRIDGE.lock().unwrap().clone().ok_or_else(|| anyhow!("Intercourse isn't started"))
@@ -84,6 +107,7 @@ fn with_direct<T>(
 pub extern "system" fn Java_app_intercourse_Native_start<'l>(
     mut env: JNIEnv<'l>,
     _class: JClass<'l>,
+    context: JObject<'l>,
     data_dir: JString<'l>,
     downloads: JString<'l>,
     name: JString<'l>,
@@ -94,6 +118,9 @@ pub extern "system" fn Java_app_intercourse_Native_start<'l>(
         let mut slot = BRIDGE.lock().unwrap();
         if slot.is_none() {
             logging::init(Path::new(&data_dir));
+            if let Err(e) = share_app_context(&mut env, &context) {
+                tracing::warn!("sound may not play: could not share the app context: {e:#}");
+            }
             *slot = Some(Arc::new(Bridge::start(Path::new(&data_dir), Path::new(&downloads), &name)?));
         }
         Ok(())
