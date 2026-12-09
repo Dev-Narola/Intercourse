@@ -34,7 +34,13 @@ if ($running) {
 }
 
 New-Item -ItemType Directory -Force $dest | Out-Null
-foreach ($f in $files) { Copy-Item -Force (Join-Path $src $f) $dest }
+# A program that just closed can stay locked for a moment (antivirus scans).
+foreach ($f in $files) {
+    for ($try = 1; ; $try++) {
+        try { Copy-Item -Force (Join-Path $src $f) $dest -ErrorAction Stop; break }
+        catch { if ($try -ge 20) { throw }; Start-Sleep -Milliseconds 500 }
+    }
+}
 
 # Start menu
 $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Intercourse.lnk'

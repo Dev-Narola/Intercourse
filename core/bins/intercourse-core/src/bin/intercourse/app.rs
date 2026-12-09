@@ -75,7 +75,18 @@ fn init_logging(dir: &Path) {
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1 << 20) {
         let _ = std::fs::rename(&path, dir.join("intercourse.old.log"));
     }
-    let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else { return };
+    let open = |p: &Path| std::fs::OpenOptions::new().create(true).append(true).open(p);
+    // Right after sign-in the file can be briefly unavailable: retry, then
+    // use a second file rather than run without a log.
+    let file = (0..10)
+        .find_map(|i| {
+            if i > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            open(&path).ok()
+        })
+        .or_else(|| open(&dir.join("intercourse.2.log")).ok());
+    let Some(file) = file else { return };
     tracing_subscriber::fmt()
         .with_writer(Mutex::new(file))
         .with_ansi(false)

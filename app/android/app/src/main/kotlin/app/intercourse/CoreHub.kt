@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Log
@@ -125,7 +126,7 @@ object CoreHub {
         val files = JSONArray()
         for (uri in uris) {
             try {
-                val pfd = ctx.contentResolver.openFileDescriptor(uri, "r") ?: continue
+                val pfd = openForSending(ctx, uri) ?: continue
                 files.put(JSONArray().put(pfd.detachFd()).put(displayName(ctx, uri)))
             } catch (e: Exception) {
                 Log.w(TAG, "can't open $uri: $e")
@@ -133,6 +134,26 @@ object CoreHub {
         }
         if (files.length() == 0) return JSONObject().put("Error", "couldn't open the files").toString()
         return Native.sendFiles(device, files.toString())
+    }
+
+    /**
+     * A descriptor the core can size and read. Some apps share a pipe instead
+     * of a file (no size): that's copied to a temporary file first, which is
+     * deleted at once; the open descriptor keeps it readable until sent.
+     */
+    private fun openForSending(ctx: Context, uri: Uri): ParcelFileDescriptor? {
+        val pfd = ctx.contentResolver.openFileDescriptor(uri, "r") ?: return null
+        if (pfd.statSize >= 0) return pfd
+        val dir = File(ctx.cacheDir, "sending").apply { mkdirs() }
+        val tmp = File.createTempFile("send", null, dir)
+        try {
+            ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
+                tmp.outputStream().use { input.copyTo(it) }
+            }
+            return ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY)
+        } finally {
+            tmp.delete()
+        }
     }
 
     private fun displayName(ctx: Context, uri: Uri): String {

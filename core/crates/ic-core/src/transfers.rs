@@ -104,26 +104,20 @@ impl Node {
     /// Sends files and folders to a paired device. Progress and the result
     /// arrive as `TransferProgress` / `TransferFinished` events.
     pub async fn send_files(&self, device: &str, paths: Vec<PathBuf>) -> Result<u64> {
-        self.start_send(device, move || ic_files::collect(&paths), Box::new(())).await
+        self.start_send(device, move || ic_files::collect(&paths)).await
     }
 
-    /// Like [`Node::send_files`] for single files sent under the given names.
-    /// `keep_alive` is dropped when the transfer ends: Android passes the open
-    /// files behind its `/proc/self/fd/N` paths, so they stay valid till then.
-    pub async fn send_named_files(
-        &self,
-        device: &str,
-        files: Vec<(PathBuf, String)>,
-        keep_alive: Box<dyn std::any::Any + Send>,
-    ) -> Result<u64> {
-        self.start_send(device, move || ic_files::collect_named(&files), keep_alive).await
+    /// Like [`Node::send_files`] for files the caller already opened, sent
+    /// under the given names. Android gets shared files from other apps as
+    /// open descriptors; they're read from those and closed when done.
+    pub async fn send_open_files(&self, device: &str, files: Vec<(std::fs::File, String)>) -> Result<u64> {
+        self.start_send(device, move || ic_files::collect_open(files)).await
     }
 
     async fn start_send(
         &self,
         device: &str,
         collect: impl FnOnce() -> Result<Vec<Outgoing>> + Send + 'static,
-        keep_alive: Box<dyn std::any::Any + Send>,
     ) -> Result<u64> {
         let (peer, name) = {
             let trust = self.inner.trust.lock().unwrap();
@@ -134,10 +128,7 @@ impl Node {
         let files = tokio::task::spawn_blocking(collect).await.map_err(|e| anyhow!(e))??;
         let transfer_id = ic_net::util::random_u64() >> 11;
         let node = self.clone();
-        tokio::spawn(async move {
-            node.run_send(peer, name, transfer_id, files).await;
-            drop(keep_alive);
-        });
+        tokio::spawn(async move { node.run_send(peer, name, transfer_id, files).await });
         Ok(transfer_id)
     }
 
@@ -209,7 +200,7 @@ impl Node {
                     });
                 }
             };
-            send_file(&mut stream, &header, &f.path, &mut progress).await?;
+            send_file(&mut stream, &header, f, &mut progress).await?;
         }
         self.emit(NodeEvent::TransferProgress {
             transfer_id,

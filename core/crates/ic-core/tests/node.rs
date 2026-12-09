@@ -266,6 +266,31 @@ async fn files_arrive_intact() {
     assert_eq!(parts.count(), 0);
 }
 
+/// What the phone does: files shared from other apps arrive as open
+/// descriptors whose paths can't be opened again. They're read from the
+/// open handle and sent under their own names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_files_are_read_from_their_handle() {
+    let a = node("A").await;
+    let b = node("B").await;
+    pair(&a, &b).await;
+    eventually("B sees A", || b.is_online(&a.id())).await;
+    let src = temp_dir("src");
+    let (_, big) = fixture(&src);
+    let want = std::fs::read(&big).unwrap();
+    let file = std::fs::File::open(&big).unwrap();
+    std::fs::rename(&big, src.join("moved.bin")).unwrap(); // the old path is gone
+
+    let mut ea = a.subscribe();
+    let mut eb = b.subscribe();
+    let id = a.send_open_files(&b.id(), vec![(file, "IMG_0042.jpg".into())]).await.unwrap();
+    let (ok, msg, _) = finished(&mut ea, id).await;
+    assert!(ok, "{msg}");
+    let (ok, msg, _) = finished(&mut eb, id).await;
+    assert!(ok, "{msg}");
+    assert_eq!(std::fs::read(b.downloads_dir().join("IMG_0042.jpg")).unwrap(), want);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn files_respect_permission() {
     let a = node("A").await;
@@ -867,4 +892,66 @@ async fn one_mouse_and_keyboard_for_a_row_of_devices() {
     )
     .await;
     eventually("home again", || pc.control_info().controlling.is_none()).await;
+}
+
+/// A phone whose speaker won't open: opening it is slow, then fails.
+#[derive(Default)]
+struct BrokenSpeaker {
+    opens: std::sync::atomic::AtomicUsize,
+}
+
+impl ic_core::audio::AudioBackend for BrokenSpeaker {
+    fn can_capture(&self) -> bool {
+        false
+    }
+    fn capture_playback(&self, _: ic_core::audio::PcmSink) -> anyhow::Result<ic_core::audio::AudioHandle> {
+        anyhow::bail!("a phone can't capture what it plays")
+    }
+    fn open_output(&self, _: ic_core::audio::PcmSource) -> anyhow::Result<ic_core::audio::AudioHandle> {
+        self.opens.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(300));
+        anyhow::bail!("no audio device")
+    }
+}
+
+/// The PC's sound streams to a phone while its mouse is on the phone. Even if
+/// the phone can't play the sound, the mouse must keep moving: its moves
+/// travel next to the sound, and must never wait for the speaker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_mouse_keeps_moving_while_sound_streams() {
+    use ic_core::input::LocalInput;
+    use ic_proto::{DeviceState, ScreenInfo};
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::Arc;
+
+    let pc = node("PC").await;
+    let phone = node("Phone").await;
+    pair(&pc, &phone).await;
+    pc.set_audio_backend(Arc::new(FakeAudio::new(true)));
+    let speaker = Arc::new(BrokenSpeaker::default());
+    phone.set_audio_backend(speaker.clone());
+    pc.set_input_capture(Arc::new(FakeCapture::default()));
+    pc.set_local_screen(ScreenInfo { width: 1920, height: 1080, scale_pct: 100 });
+    let on_phone = Arc::new(FakeInjector::default());
+    phone.set_input_injector(on_phone.clone());
+    phone.set_local_screen(ScreenInfo { width: 1080, height: 2400, scale_pct: 200 });
+    phone.set_local_state(DeviceState { screen_on: true, ..Default::default() });
+    pc.set_layout(&["PC".into(), phone.id()]).unwrap();
+    eventually("the mouse goes to the phone", || {
+        pc.local_input(LocalInput::Edge { right: true, frac: 500 });
+        pc.control_info().controlling == Some(phone.id())
+    })
+    .await;
+    eventually("the phone knows", || phone.control_info().controlled_by == Some(pc.id())).await;
+
+    pc.set_sound_route(Some(&phone.id())).await.unwrap();
+    eventually("the phone tries to play it", || speaker.opens.load(Relaxed) >= 1).await;
+    let start = std::time::Instant::now();
+    for _ in 0..10 {
+        let before = on_phone.got.lock().unwrap().len();
+        pc.local_input(LocalInput::Move { dx: 10, dy: 0 });
+        eventually("the move arrives", || on_phone.got.lock().unwrap().len() > before).await;
+    }
+    assert!(start.elapsed() < Duration::from_secs(2), "moves were held up: {:?}", start.elapsed());
+    assert_eq!(speaker.opens.load(Relaxed), 1, "a speaker that failed isn't retried for every packet");
 }

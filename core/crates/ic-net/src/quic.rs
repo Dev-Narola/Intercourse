@@ -42,9 +42,16 @@ fn transport() -> Arc<quinn::TransportConfig> {
     t.stream_receive_window(quinn::VarInt::from_u32(2 * 1024 * 1024));
     t.receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024));
     t.send_window(8 * 1024 * 1024);
-    t.datagram_receive_buffer_size(Some(512 * 1024));
+    // Datagrams (sound, mouse moves) are only useful when fresh: a short
+    // queue, so a busy network drops old sound instead of delaying the mouse.
+    t.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
+    t.datagram_receive_buffer_size(Some(256 * 1024));
     Arc::new(t)
 }
+
+/// Bytes of datagrams that may wait to be sent (about 0.3 s of PC sound).
+/// When it's full, the oldest are dropped.
+pub const DATAGRAM_SEND_BUFFER: usize = 64 * 1024;
 
 fn key_der(key_pkcs8: &[u8]) -> PrivateKeyDer<'static> {
     PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pkcs8.to_vec()))

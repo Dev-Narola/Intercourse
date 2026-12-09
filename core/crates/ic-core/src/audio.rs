@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use ic_proto::ipc::{NodeEvent, SoundInfo};
+use ic_net::quic::DATAGRAM_SEND_BUFFER;
 use ic_proto::{datagram, AudioFormat, DeviceState, Msg};
 use tracing::{debug, info, warn};
 
@@ -65,6 +66,10 @@ const MAX_MS: u32 = 200;
 const IDLE_CLOSE: Duration = Duration::from_secs(30);
 /// Packet length.
 const PACKET_MS: u32 = 5;
+/// Sound waiting to be sent beyond this (about 0.1 s of PC sound) is skipped.
+const MAX_BACKLOG: usize = 20 * 1024;
+/// After the output failed to open, wait this long before trying again.
+const OUTPUT_RETRY: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(crate) struct AudioState {
@@ -81,6 +86,15 @@ pub(crate) struct AudioState {
     pub(crate) local_state: Option<DeviceState>,
     /// Peers that currently report earbuds or headphones, most recent last.
     headphones: Vec<String>,
+    output_opening: Opening,
+    mic_opening: Opening,
+}
+
+/// An output being opened, or one that failed to open recently.
+#[derive(Default)]
+struct Opening {
+    busy: bool,
+    retry_at: Option<Instant>,
 }
 
 struct Route {
@@ -264,7 +278,7 @@ impl Node {
                 let mixer = self.inner.audio.lock().unwrap().mixer.clone();
                 mixer.lock().unwrap().add(peer, stream, format);
                 info!("playing sound from {}", self.peer_name(peer));
-                self.ensure_output();
+                self.open_output_soon(false);
                 self.emit_sound();
             }
             Msg::AudioStop { stream } => {
@@ -286,7 +300,7 @@ impl Node {
                 let mixer = self.inner.audio.lock().unwrap().mic_mixer.clone();
                 mixer.lock().unwrap().add(peer, stream, format);
                 info!("playing the mic of {}", self.peer_name(peer));
-                self.ensure_mic_output();
+                self.open_output_soon(true);
             }
             Msg::MicStop { stream } => {
                 let mixer = self.inner.audio.lock().unwrap().mic_mixer.clone();
@@ -367,14 +381,8 @@ impl Node {
             };
             let known = mixer.lock().unwrap().push(&peer, stream, seq, samples);
             if known {
-                let a = self.inner.audio.lock().unwrap();
-                let closed = if mic { a.mic_output.is_none() } else { a.output.is_none() };
-                drop(a);
-                match (closed, mic) {
-                    (true, false) => self.ensure_output(),
-                    (true, true) => self.ensure_mic_output(),
-                    _ => {}
-                }
+                // Never opened here: this loop also carries the mouse.
+                self.open_output_soon(mic);
             }
         }
     }
@@ -422,51 +430,65 @@ impl Node {
         Ok(MicSend { stream, tx, _capture: capture })
     }
 
-    fn ensure_mic_output(&self) {
-        let (backend, mixer) = {
-            let a = self.inner.audio.lock().unwrap();
-            if a.mic_output.is_some() {
+    /// Opens the output for sound (or for a mic) unless it's open. Opening a
+    /// sound device can take a while, and the loops that call this also carry
+    /// mouse moves and clicks, so it happens on a blocking thread: one attempt
+    /// at a time, and after a failure not again for a few seconds.
+    fn open_output_soon(&self, mic: bool) {
+        {
+            let mut a = self.inner.audio.lock().unwrap();
+            let open = if mic { a.mic_output.is_some() } else { a.output.is_some() };
+            let o = if mic { &mut a.mic_opening } else { &mut a.output_opening };
+            if open || o.busy || o.retry_at.is_some_and(|t| Instant::now() < t) {
                 return;
             }
-            match &a.backend {
-                Some(b) => (b.clone(), a.mic_mixer.clone()),
-                None => return warn!("a mic arrived but this device has no audio output"),
-            }
-        };
-        mixer.lock().unwrap().touch();
-        let fill = mixer.clone();
-        match backend.open_mic_output(Box::new(move |out, format| fill.lock().unwrap().fill(out, format))) {
-            Ok(h) => {
-                let mut a = self.inner.audio.lock().unwrap();
-                if a.mic_output.is_none() {
-                    a.mic_output = Some(h);
-                }
-            }
-            Err(e) => warn!("could not open an output for the mic: {e:#}"),
+            o.busy = true;
         }
+        let node = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let ok = node.open_output(mic);
+            let mut a = node.inner.audio.lock().unwrap();
+            let o = if mic { &mut a.mic_opening } else { &mut a.output_opening };
+            o.busy = false;
+            o.retry_at = (!ok).then(|| Instant::now() + OUTPUT_RETRY);
+        });
     }
 
-    fn ensure_output(&self) {
+    /// Whether the output is open now.
+    fn open_output(&self, mic: bool) -> bool {
+        let what = if mic { "an output for the mic" } else { "the audio output" };
         let (backend, mixer) = {
             let a = self.inner.audio.lock().unwrap();
-            if a.output.is_some() {
-                return;
+            let open = if mic { a.mic_output.is_some() } else { a.output.is_some() };
+            if open {
+                return true;
             }
+            let mixer = if mic { a.mic_mixer.clone() } else { a.mixer.clone() };
             match &a.backend {
-                Some(b) => (b.clone(), a.mixer.clone()),
-                None => return warn!("sound arrived but this device has no audio output"),
+                Some(b) => (b.clone(), mixer),
+                None => {
+                    warn!("sound arrived but this device has no audio output");
+                    return false;
+                }
             }
         };
         mixer.lock().unwrap().touch();
         let fill = mixer.clone();
-        match backend.open_output(Box::new(move |out, format| fill.lock().unwrap().fill(out, format))) {
+        let fill: PcmSource = Box::new(move |out, format| fill.lock().unwrap().fill(out, format));
+        let opened = if mic { backend.open_mic_output(fill) } else { backend.open_output(fill) };
+        match opened {
             Ok(h) => {
                 let mut a = self.inner.audio.lock().unwrap();
-                if a.output.is_none() {
-                    a.output = Some(h);
+                let slot = if mic { &mut a.mic_output } else { &mut a.output };
+                if slot.is_none() {
+                    *slot = Some(h);
                 }
+                true
             }
-            Err(e) => warn!("could not open the audio output: {e:#}"),
+            Err(e) => {
+                warn!("could not open {what}: {e:#}");
+                false
+            }
         }
     }
 
@@ -509,6 +531,8 @@ struct Packetizer {
     seq: u32,
     /// Send silent packets too (a mic: the gap would read as a dropout).
     keep_silence: bool,
+    /// Packets skipped because the network was behind.
+    skipped: u64,
 }
 
 impl Packetizer {
@@ -518,7 +542,7 @@ impl Packetizer {
         tx: tokio::sync::mpsc::Sender<Msg>,
         start: fn(u8, AudioFormat) -> Msg,
     ) -> Self {
-        Self { stream, conn, tx, start, format: None, pending: Vec::new(), seq: 0, keep_silence: false }
+        Self { stream, conn, tx, start, format: None, pending: Vec::new(), seq: 0, keep_silence: false, skipped: 0 }
     }
 
     /// Called on the capture thread: never blocks.
@@ -542,7 +566,15 @@ impl Packetizer {
         let chunk = frames * out_ch;
         while self.pending.len() >= chunk {
             let samples = &self.pending[..chunk];
-            if self.keep_silence || samples.iter().any(|&s| s != 0) {
+            let backlog = DATAGRAM_SEND_BUFFER.saturating_sub(self.conn.datagram_send_buffer_space());
+            if backlog > MAX_BACKLOG {
+                // The network isn't keeping up: skip sound rather than queue
+                // it, so mouse moves (datagrams too) aren't held up behind it.
+                self.skipped += 1;
+                if self.skipped.is_power_of_two() {
+                    debug!("network busy: {} sound packets skipped", self.skipped);
+                }
+            } else if self.keep_silence || samples.iter().any(|&s| s != 0) {
                 let d = datagram::audio(self.stream, self.seq, samples);
                 if let Err(e) = self.conn.send_datagram(d.into()) {
                     debug!("audio datagram not sent: {e}");

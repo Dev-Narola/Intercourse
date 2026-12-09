@@ -367,13 +367,10 @@ impl Bridge {
     fn send_fds(&self, device: &str, files: Vec<(i32, String)>) -> Result<u64> {
         use std::os::fd::FromRawFd;
         // SAFETY: the app detached these descriptors and hands them to us.
-        let open: Vec<std::fs::File> =
-            files.iter().map(|(fd, _)| unsafe { std::fs::File::from_raw_fd(*fd) }).collect();
-        let named = files
-            .into_iter()
-            .map(|(fd, name)| (std::path::PathBuf::from(format!("/proc/self/fd/{fd}")), name))
-            .collect();
-        self.rt.block_on(self.node.send_named_files(device, named, Box::new(open)))
+        // They're read directly: opening `/proc/self/fd/N` again is refused
+        // for files from other apps (media storage checks this app's rights).
+        let open = files.into_iter().map(|(fd, name)| (unsafe { std::fs::File::from_raw_fd(fd) }, name)).collect();
+        self.rt.block_on(self.node.send_open_files(device, open))
     }
 
     #[cfg(not(unix))]

@@ -6,7 +6,9 @@
 //!   32-byte BLAKE3 hash of those bytes. Data lands in `name.part` and is only
 //!   renamed into place once the hash matches.
 
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
 use ic_proto::framing::write_frame;
@@ -17,12 +19,38 @@ pub const CHUNK: usize = 64 * 1024;
 pub const MAX_FILES: usize = 10_000;
 const MAX_DEPTH: usize = 32;
 const MAX_COMPONENT_CHARS: usize = 200;
+/// QUIC stream error code: the sender couldn't read the file.
+const SEND_FAILED: u32 = 0x46;
 
 /// One file to send.
 #[derive(Debug, Clone)]
 pub struct Outgoing {
-    pub path: PathBuf,
+    pub source: Source,
     pub entry: FileEntry,
+}
+
+/// Where a file's bytes come from.
+#[derive(Debug, Clone)]
+pub enum Source {
+    Path(PathBuf),
+    /// A file the caller already opened. Android apps get files from other
+    /// apps as open descriptors, and opening them again by path is refused.
+    Open(Arc<std::fs::File>),
+}
+
+impl Source {
+    async fn open(&self, name: &str) -> Result<tokio::fs::File> {
+        match self {
+            Source::Path(p) => {
+                tokio::fs::File::open(p).await.with_context(|| format!("can't open {}", p.display()))
+            }
+            Source::Open(file) => {
+                let mut f = file.try_clone().with_context(|| format!("can't read {name}"))?;
+                f.seek(SeekFrom::Start(0)).with_context(|| format!("can't read {name}"))?;
+                Ok(tokio::fs::File::from_std(f))
+            }
+        }
+    }
 }
 
 /// Expands files and folders into the files to send. A folder's own name
@@ -40,7 +68,7 @@ pub fn collect(paths: &[PathBuf]) -> Result<Vec<Outgoing>> {
             walk(p, &name, 1, &mut out)?;
         } else if meta.is_file() {
             out.push(Outgoing {
-                path: p.clone(),
+                source: Source::Path(p.clone()),
                 entry: FileEntry { name: name.clone(), rel_path: name, size: meta.len() },
             });
         }
@@ -50,18 +78,17 @@ pub fn collect(paths: &[PathBuf]) -> Result<Vec<Outgoing>> {
     Ok(out)
 }
 
-/// Single files given with the names to send them under. For paths that
-/// don't carry a useful name, such as Android's `/proc/self/fd/N`.
-pub fn collect_named(items: &[(PathBuf, String)]) -> Result<Vec<Outgoing>> {
+/// Files the caller already opened, with the names to send them under.
+pub fn collect_open(items: Vec<(std::fs::File, String)>) -> Result<Vec<Outgoing>> {
     ensure!(items.len() <= MAX_FILES, "too many files (the limit is {MAX_FILES})");
     let mut out = Vec::with_capacity(items.len());
-    for (path, name) in items {
-        let meta = std::fs::metadata(path).with_context(|| format!("can't open {name}"))?;
+    for (file, name) in items {
+        let meta = file.metadata().with_context(|| format!("can't read {name}"))?;
         ensure!(meta.is_file(), "{name} isn't a file");
-        let name = name.rsplit(['/', '\\']).next().unwrap_or(name).trim().to_string();
+        let name = name.rsplit(['/', '\\']).next().unwrap_or(&name).trim().to_string();
         let name = if name.is_empty() { "file".to_string() } else { name };
         out.push(Outgoing {
-            path: path.clone(),
+            source: Source::Open(Arc::new(file)),
             entry: FileEntry { name: name.clone(), rel_path: name, size: meta.len() },
         });
     }
@@ -81,7 +108,7 @@ fn walk(dir: &Path, rel: &str, depth: usize, out: &mut Vec<Outgoing>) -> Result<
             walk(&e.path(), &child, depth + 1, out)?;
         } else if kind.is_file() {
             out.push(Outgoing {
-                path: e.path(),
+                source: Source::Path(e.path()),
                 entry: FileEntry { name, rel_path: child, size: e.metadata()?.len() },
             });
         }
@@ -149,22 +176,37 @@ pub fn part_path(dest: &Path) -> PathBuf {
 }
 
 /// Sends one file on its own stream. `progress` gets byte counts as they go.
+/// If the file can't be read, the stream is reset, so the receiver hears it
+/// failed rather than seeing it end early.
 pub async fn send_file(
     send: &mut quinn::SendStream,
     header: &FileStreamHeader,
-    path: &Path,
+    file: &Outgoing,
     progress: &mut (dyn FnMut(u64) + Send),
 ) -> Result<()> {
+    let result = send_bytes(send, header, file, progress).await;
+    if result.is_err() {
+        let _ = send.reset(quinn::VarInt::from_u32(SEND_FAILED));
+    }
+    result
+}
+
+async fn send_bytes(
+    send: &mut quinn::SendStream,
+    header: &FileStreamHeader,
+    file: &Outgoing,
+    progress: &mut (dyn FnMut(u64) + Send),
+) -> Result<()> {
+    let name = &file.entry.rel_path;
+    let mut f = file.source.open(name).await?;
     write_frame(send, &StreamHeader::File(header.clone())).await?;
-    let mut f =
-        tokio::fs::File::open(path).await.with_context(|| format!("can't open {}", path.display()))?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; CHUNK];
     let mut left = header.size;
     while left > 0 {
         let want = (left as usize).min(CHUNK);
-        let n = f.read(&mut buf[..want]).await?;
-        ensure!(n > 0, "{} got shorter while it was being sent", path.display());
+        let n = f.read(&mut buf[..want]).await.with_context(|| format!("can't read {name}"))?;
+        ensure!(n > 0, "{name} got shorter while it was being sent");
         hasher.update(&buf[..n]);
         send.write_all(&buf[..n]).await?;
         left -= n as u64;
@@ -193,7 +235,14 @@ pub async fn receive_file(
     let mut left = size;
     while left > 0 {
         let want = (left as usize).min(CHUNK);
-        let n = recv.read(&mut buf[..want]).await?.context("the sender stopped early")?;
+        let n = match recv.read(&mut buf[..want]).await {
+            Ok(Some(n)) => n,
+            Ok(None) => bail!("the sender stopped early"),
+            Err(quinn::ReadError::Reset(code)) if code == quinn::VarInt::from_u32(SEND_FAILED) => {
+                bail!("the sender couldn't read the file")
+            }
+            Err(e) => return Err(e.into()),
+        };
         hasher.update(&buf[..n]);
         f.write_all(&buf[..n]).await?;
         left -= n as u64;
