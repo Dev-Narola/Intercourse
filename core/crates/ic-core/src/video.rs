@@ -755,8 +755,14 @@ mod tests {
     #[test]
     fn a_full_queue_means_congestion() {
         let (tx, mut rx) = mpsc::channel(2);
-        let mut s =
-            Source { peer: "pc".into(), generation: 1, frames: tx, want_key: false, skipping: false, _mic: None };
+        let mut s = Source {
+            peer: "pc".into(),
+            generation: 1,
+            frames: tx,
+            want_key: false,
+            skipping: false,
+            _mic: None,
+        };
         let fine = FrameAck::default();
         assert_eq!(s.queue(true, || frame(true)), fine);
         assert_eq!(s.queue(false, || frame(false)), fine);

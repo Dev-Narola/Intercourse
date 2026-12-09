@@ -894,6 +894,83 @@ async fn one_mouse_and_keyboard_for_a_row_of_devices() {
     eventually("home again", || pc.control_info().controlling.is_none()).await;
 }
 
+/// Two PCs, each with its own mouse and keyboard, each able to reach the
+/// other. They must never send theirs to each other at the same time (each
+/// would type on the other): the mouse in use wins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_pcs_never_control_each_other_at_once() {
+    use ic_core::input::LocalInput;
+    use ic_proto::{InputEvent, ScreenInfo};
+    use std::sync::Arc;
+
+    let desk = node("Desk").await;
+    let laptop = node("Laptop").await;
+    pair(&desk, &laptop).await;
+    let desk_hooks = Arc::new(FakeCapture::default());
+    let laptop_hooks = Arc::new(FakeCapture::default());
+    let on_desk = Arc::new(FakeInjector::default());
+    let on_laptop = Arc::new(FakeInjector::default());
+    desk.set_input_capture(desk_hooks.clone());
+    desk.set_input_injector(on_desk.clone());
+    laptop.set_input_capture(laptop_hooks.clone());
+    laptop.set_input_injector(on_laptop.clone());
+    desk.set_local_screen(ScreenInfo { width: 1920, height: 1080, scale_pct: 100 });
+    laptop.set_local_screen(ScreenInfo { width: 1280, height: 800, scale_pct: 100 });
+    // The laptop sits right of the desk, set up on both.
+    desk.set_layout(&["Desk".into(), "Laptop".into()]).unwrap();
+    laptop.set_layout(&["Desk".into(), "Laptop".into()]).unwrap();
+
+    eventually("the desk's mouse goes to the laptop", || {
+        desk.local_input(LocalInput::Edge { right: true, frac: 500 });
+        desk.control_info().controlling == Some(laptop.id())
+    })
+    .await;
+    eventually("the laptop knows", || laptop.control_info().controlled_by == Some(desk.id())).await;
+
+    // The laptop's touchpad is used: the desk gets its mouse back, at the
+    // edge facing the laptop, and the laptop is its own again.
+    laptop.local_input(LocalInput::Active);
+    eventually("the desk's mouse is home", || desk.control_info().controlling.is_none()).await;
+    let (captured, at) = *desk_hooks.calls.lock().unwrap().last().unwrap();
+    assert!(!captured && at == Some((1918, 539)), "{captured} {at:?}");
+    eventually("the laptop is free", || laptop.control_info().controlled_by.is_none()).await;
+    assert_eq!(on_laptop.last(), Some(InputEvent::Leave), "keys held for the desk are let go");
+
+    // Now the touchpad pushes on to the desk: only the laptop controls.
+    eventually("the laptop's mouse goes to the desk", || {
+        laptop.local_input(LocalInput::Edge { right: false, frac: 500 });
+        laptop.control_info().controlling == Some(desk.id())
+    })
+    .await;
+    eventually("the desk knows", || desk.control_info().controlled_by == Some(laptop.id())).await;
+    assert_eq!(desk.control_info().controlling, None);
+
+    // The desk's own mouse is used: the laptop's goes home.
+    desk.local_input(LocalInput::Active);
+    eventually("the laptop's mouse is home", || laptop.control_info().controlling.is_none()).await;
+    eventually("the desk is free", || desk.control_info().controlled_by.is_none()).await;
+
+    // A laptop that doesn't say its own mouse moved (an older version), or
+    // both pushing at once: the desk's mouse is on the laptop when the
+    // laptop's comes over. The desk takes its own mouse back first.
+    eventually("the desk's mouse goes to the laptop again", || {
+        desk.local_input(LocalInput::Edge { right: true, frac: 500 });
+        desk.control_info().controlling == Some(laptop.id())
+    })
+    .await;
+    eventually("the laptop knows again", || laptop.control_info().controlled_by == Some(desk.id())).await;
+    laptop.local_input(LocalInput::Edge { right: false, frac: 500 });
+    eventually("only the laptop controls", || {
+        let (d, l) = (desk.control_info(), laptop.control_info());
+        d.controlling.is_none()
+            && d.controlled_by == Some(laptop.id())
+            && l.controlling == Some(desk.id())
+            && l.controlled_by.is_none()
+    })
+    .await;
+    assert_eq!(desk_hooks.calls.lock().unwrap().last(), Some(&(false, Some((960, 540)))), "not captured");
+}
+
 /// A phone whose speaker won't open: opening it is slow, then fails.
 #[derive(Default)]
 struct BrokenSpeaker {

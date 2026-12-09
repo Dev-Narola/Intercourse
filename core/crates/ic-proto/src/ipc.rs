@@ -332,7 +332,10 @@ pub enum IpcReply {
     Control(ControlInfo),
     /// After `ScreenFrame`: whether the encoder should make a keyframe now,
     /// and whether the network dropped frames (send fewer bits).
-    FrameTaken { keyframe: bool, congested: bool },
+    FrameTaken {
+        keyframe: bool,
+        congested: bool,
+    },
 }
 
 #[cfg(test)]

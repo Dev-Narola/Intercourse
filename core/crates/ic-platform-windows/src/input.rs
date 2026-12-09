@@ -11,6 +11,12 @@
 //! **Injection** ([`SendInputInjector`]): `SendInput`, with keys by scan code
 //! so the keyboard layout of this PC applies. Windows of programs running as
 //! administrator ignore it (the core isn't elevated).
+//!
+//! While another device's cursor is here, the first use of this PC's own
+//! mouse is reported ([`LocalInput::Active`]) so that device's mouse goes
+//! back to it. And where another device left the cursor at a side edge, this
+//! PC's own mouse must move away from the edge before pushing on it counts:
+//! a nudge of the touchpad there isn't a push on to the next device.
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -86,6 +92,14 @@ struct Shared {
 }
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
+
+/// Another device's cursor is here and this PC's own mouse hasn't been used
+/// since it came: the next use is reported as [`LocalInput::Active`].
+static CONTROLLED: AtomicBool = AtomicBool::new(false);
+
+/// Another device put the cursor where it is: edge pushes don't count until
+/// this PC's own mouse has moved it away from the side edges.
+static EDGE_HOLD: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static LAST_EDGE: Cell<Option<Instant>> = const { Cell::new(None) };
@@ -266,6 +280,9 @@ unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
 fn on_mouse(s: &Shared, msg: u32, m: &MSLLHOOKSTRUCT) -> bool {
     let injected = m.flags & LLMHF_INJECTED != 0 && !s.test;
     if !s.captured.load(Ordering::Relaxed) {
+        if !injected && CONTROLLED.swap(false, Ordering::Relaxed) {
+            let _ = s.tx.send(LocalInput::Active); // before any edge push it makes
+        }
         if msg == WM_MOUSEMOVE && !injected {
             check_edge(s, m.pt);
         }
@@ -309,6 +326,12 @@ fn on_mouse(s: &Shared, msg: u32, m: &MSLLHOOKSTRUCT) -> bool {
 fn check_edge(s: &Shared, pt: POINT) {
     let (l, t, w, h) = virtual_screen();
     let (w, h) = (w as i32, h as i32);
+    if EDGE_HOLD.load(Ordering::Relaxed) {
+        if pt.x > l + 1 && pt.x < l + w - 2 {
+            EDGE_HOLD.store(false, Ordering::Relaxed);
+        }
+        return;
+    }
     let right = pt.x >= l + w - 1;
     if !right && pt.x > l {
         return;
@@ -447,7 +470,11 @@ impl InputInjector for SendInputInjector {
 
     fn inject(&self, ev: &InputEvent) {
         match ev {
-            InputEvent::Enter { x, y } | InputEvent::Move { x, y } => move_to(*x, *y),
+            InputEvent::Enter { x, y } | InputEvent::Move { x, y } => {
+                CONTROLLED.store(true, Ordering::Relaxed);
+                EDGE_HOLD.store(true, Ordering::Relaxed);
+                move_to(*x, *y);
+            }
             InputEvent::Button { button, down } => {
                 let mut held = self.held.lock().unwrap();
                 if *down {
@@ -475,6 +502,7 @@ impl InputInjector for SendInputInjector {
                 send_key(*key, *down);
             }
             InputEvent::Leave => {
+                CONTROLLED.store(false, Ordering::Relaxed);
                 let (keys, buttons) = std::mem::take(&mut *self.held.lock().unwrap());
                 for k in keys {
                     send_key(k, false);

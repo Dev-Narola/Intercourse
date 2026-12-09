@@ -448,6 +448,9 @@ pub enum Msg {
     },
     /// The screen viewer lost frames: please send a keyframe soon.
     ScreenKeyframeWant,
+    /// My own mouse was just used here while yours was on my screen: yours
+    /// goes back to you, so the two of us never send ours to each other.
+    InputTakenBack,
 }
 
 /// Raw PCM: signed 16-bit little-endian, interleaved.
@@ -583,6 +586,7 @@ mod tests {
             Msg::InputKey { key: 0x04, down: true, text: Some("a".into()) },
             Msg::InputLeave,
             Msg::InputRefused { message: "no".into() },
+            Msg::InputTakenBack,
         ];
         for m in msgs {
             let bytes = encode(&m).unwrap();

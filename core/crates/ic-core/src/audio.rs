@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use ic_proto::ipc::{NodeEvent, SoundInfo};
 use ic_net::quic::DATAGRAM_SEND_BUFFER;
+use ic_proto::ipc::{NodeEvent, SoundInfo};
 use ic_proto::{datagram, AudioFormat, DeviceState, Msg};
 use tracing::{debug, info, warn};
 
@@ -542,7 +542,17 @@ impl Packetizer {
         tx: tokio::sync::mpsc::Sender<Msg>,
         start: fn(u8, AudioFormat) -> Msg,
     ) -> Self {
-        Self { stream, conn, tx, start, format: None, pending: Vec::new(), seq: 0, keep_silence: false, skipped: 0 }
+        Self {
+            stream,
+            conn,
+            tx,
+            start,
+            format: None,
+            pending: Vec::new(),
+            seq: 0,
+            keep_silence: false,
+            skipped: 0,
+        }
     }
 
     /// Called on the capture thread: never blocks.

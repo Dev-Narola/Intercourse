@@ -13,6 +13,12 @@
 //! screen off) or offline; the user sees why instead. A device being
 //! controlled applies the input through its [`InputInjector`], if its user
 //! lets the controlling device do that.
+//!
+//! Two PCs must never send their mouse and keyboard to each other at once
+//! (each would then type on the other). So the mouse in use wins: when a
+//! controlled PC's own mouse moves ([`LocalInput::Active`]), the controlling
+//! device's mouse goes back to it ([`Msg::InputTakenBack`]); and a PC whose
+//! mouse is on a device that starts controlling it takes its mouse back first.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -74,6 +80,9 @@ pub enum LocalInput {
         text: Option<String>,
     },
     Hotkey(Hotkey),
+    /// Not captured: this PC's own mouse was used while another device's
+    /// cursor was here (reported once each time that device takes control).
+    Active,
 }
 
 /// Ctrl+Alt+Shift+Left/Right: the next device that way. Ctrl+Alt+Shift+H
@@ -213,6 +222,7 @@ impl Node {
         let me = self.inner.identity.id.clone();
         let current = self.inner.input.lock().unwrap().remote.as_ref().map(|r| r.device.clone());
         match (ev, current) {
+            (LocalInput::Active, _) => self.take_back_control(),
             (LocalInput::Edge { right, frac }, None) => {
                 if let Some(to) = self.neighbour(&me, right) {
                     self.go_to(&to, Arrive::Edge { left: right, frac: f64::from(frac) / 1000.0 });
@@ -409,6 +419,13 @@ impl Node {
             }
             Msg::InputEnter { x, y } => match self.may_control(peer) {
                 Ok(injector) => {
+                    // Our mouse is on that device and its own mouse is coming
+                    // here: take ours back, or each would type on the other.
+                    let ours_there =
+                        self.inner.input.lock().unwrap().remote.as_ref().is_some_and(|r| r.device == peer);
+                    if ours_there {
+                        self.go_home(None);
+                    }
                     let previous = {
                         let mut s = self.inner.input.lock().unwrap();
                         s.controlled_by.replace((peer.to_string(), 0)).map(|c| c.0)
@@ -435,8 +452,32 @@ impl Node {
                     self.notice(peer, message);
                 }
             }
+            Msg::InputTakenBack => {
+                // Back at the edge facing that device, at the height it was at.
+                let frac = {
+                    let s = self.inner.input.lock().unwrap();
+                    s.remote
+                        .as_ref()
+                        .filter(|r| r.device == peer)
+                        .map(|r| r.y / (f64::from(r.screen.height.max(2)) - 1.0))
+                };
+                if let Some(frac) = frac {
+                    info!("{} is using its own mouse", self.peer_name(peer));
+                    self.go_home(Some(frac.clamp(0.0, 1.0)));
+                }
+            }
             _ => {}
         }
+    }
+
+    /// This device's own mouse was used while another device controlled it:
+    /// that device gets its mouse and keyboard back.
+    fn take_back_control(&self) {
+        let by = self.inner.input.lock().unwrap().controlled_by.as_ref().map(|c| c.0.clone());
+        let Some(by) = by else { return };
+        self.send_input_quiet(&by, Msg::InputTakenBack);
+        self.release_control(&by);
+        info!("this device's own mouse is in use: {}'s went back", self.peer_name(&by));
     }
 
     /// The injector, if `peer` may control this device now; else why not.
