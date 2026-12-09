@@ -431,8 +431,20 @@ class _Transfers extends StatelessWidget {
             title: Text(_title(t)),
             subtitle: t.finished
                 ? Text(t.ok ? (t.incoming ? 'Tap to open' : 'Done') : t.message, maxLines: 1)
-                : Padding(padding: const EdgeInsets.only(top: 6), child: _Progress(value: t.fraction)),
-            additionalInfo: t.finished ? null : Text(sizeText(t.total)),
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Padding(padding: const EdgeInsets.only(top: 6), child: _Progress(value: t.fraction)),
+                      const SizedBox(height: 4),
+                      Text(
+                        !t.incoming && t.total > 0 && t.done >= t.total
+                            ? 'Waiting for ${state.nameOf(t.device)} to finish saving…'
+                            : '${sizeText(t.done)} of ${sizeText(t.total)}',
+                        maxLines: 1,
+                      ),
+                    ],
+                  ),
+            additionalInfo: t.finished ? null : Text('${(t.fraction * 100).floor()}%'),
             trailing: t.finished && t.ok ? const Icon(CupertinoIcons.checkmark_alt, color: Ic.ok) : null,
             onTap: t.finished && t.ok && t.savedTo != null
                 ? () => CoreChannel.call<void>('openFile', t.savedTo)

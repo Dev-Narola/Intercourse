@@ -4,8 +4,9 @@
 //! Questions use the modern task dialog (large heading, named buttons, the
 //! app icon) when the visual-styles manifest is present, else a message box.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows_sys::core::{BOOL, HRESULT};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -16,14 +17,16 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Controls::{
-    TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, TDF_SIZE_TO_CONTENT,
-    TDF_USE_HICON_MAIN, TDN_CREATED,
+    TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDE_CONTENT, TDF_ALLOW_DIALOG_CANCELLATION, TDF_CALLBACK_TIMER,
+    TDF_SHOW_PROGRESS_BAR, TDF_SIZE_TO_CONTENT, TDF_USE_HICON_MAIN, TDM_CLICK_BUTTON, TDM_SET_ELEMENT_TEXT,
+    TDM_SET_PROGRESS_BAR_POS, TDN_CREATED, TDN_TIMER,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, FindWindowW, GetWindowThreadProcessId, MessageBoxW, PostMessageW, SetForegroundWindow,
-    SetWindowPos, HWND_TOPMOST, IDNO, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_SETFOREGROUND,
-    MB_TOPMOST, MB_YESNO, SM_CXICON, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNORMAL, WM_CLOSE, WM_COMMAND,
+    DestroyIcon, FindWindowW, GetWindowThreadProcessId, MessageBoxW, PostMessageW, SendMessageW,
+    SetForegroundWindow, SetWindowPos, HWND_TOPMOST, IDNO, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION,
+    MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, SM_CXICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNORMAL,
+    WM_CLOSE, WM_COMMAND,
 };
 
 use crate::icon;
@@ -139,6 +142,95 @@ pub fn notice(title: &str, heading: &str, body: &str) {
             t.as_ptr(),
             MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST,
         );
+    }
+}
+
+/// What a progress window shows. The work updates it; the window reads it
+/// five times a second.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProgressView {
+    /// 0–100.
+    pub percent: u32,
+    /// The line under the heading, e.g. "12.0 MB of 450.0 MB · 8.2 MB/s".
+    pub line: String,
+    /// The work ended: the window closes.
+    pub finished: bool,
+}
+
+const HIDE: i32 = 102;
+
+/// A progress window's link to its [`ProgressView`], and what it shows now.
+struct Following {
+    view: Arc<Mutex<ProgressView>>,
+    shown: RefCell<ProgressView>,
+}
+
+unsafe extern "system" fn follow_progress(
+    hwnd: HWND,
+    msg: u32,
+    _: WPARAM,
+    _: LPARAM,
+    data: isize,
+) -> HRESULT {
+    // SAFETY: `data` is the `Following` that `progress` keeps alive while the dialog runs.
+    let f = &*(data as *const Following);
+    if msg == TDN_CREATED as u32 {
+        // On top, without taking the keyboard from what the user is doing.
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    if msg == TDN_CREATED as u32 || msg == TDN_TIMER as u32 {
+        let now = f.view.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut shown = f.shown.borrow_mut();
+        if now.finished {
+            SendMessageW(hwnd, TDM_CLICK_BUTTON as u32, HIDE as usize, 0);
+            return 0;
+        }
+        if now.percent != shown.percent {
+            SendMessageW(hwnd, TDM_SET_PROGRESS_BAR_POS as u32, now.percent.min(100) as usize, 0);
+        }
+        if now.line != shown.line {
+            let line = wide(&now.line);
+            SendMessageW(hwnd, TDM_SET_ELEMENT_TEXT as u32, TDE_CONTENT as usize, line.as_ptr() as isize);
+        }
+        *shown = now;
+    }
+    0
+}
+
+/// A window with a progress bar that follows `view` until the work ends
+/// (`finished`) or the user hides it; hiding doesn't stop the work. Blocks:
+/// run it on its own thread. Without task dialogs it shows nothing.
+pub fn progress(title: &str, heading: &str, view: Arc<Mutex<ProgressView>>) {
+    let Some(show) = task_dialog_fn() else { return };
+    let first = view.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (t, h, c, hide) = (wide(title), wide(heading), wide(&first.line), wide("Hide"));
+    let buttons = [TASKDIALOG_BUTTON { nButtonID: HIDE, pszButtonText: hide.as_ptr() }];
+    // The first update sets the bar (the line is already there).
+    let following = Following { view, shown: RefCell::new(ProgressView { percent: u32::MAX, ..first }) };
+    let size = icon::metric(SM_CXICON, 32);
+    let main_icon = icon::make_icon(size, true);
+    // SAFETY: every string, array and `following` outlive the call; the struct is zeroed first.
+    unsafe {
+        let mut cfg: TASKDIALOGCONFIG = std::mem::zeroed();
+        cfg.cbSize = std::mem::size_of::<TASKDIALOGCONFIG>() as u32;
+        cfg.dwFlags = TDF_SHOW_PROGRESS_BAR | TDF_CALLBACK_TIMER | TDF_ALLOW_DIALOG_CANCELLATION;
+        if !main_icon.is_null() {
+            cfg.dwFlags |= TDF_USE_HICON_MAIN;
+            cfg.Anonymous1.hMainIcon = main_icon;
+        }
+        cfg.pszWindowTitle = t.as_ptr();
+        cfg.pszMainInstruction = h.as_ptr();
+        cfg.pszContent = c.as_ptr();
+        cfg.cButtons = buttons.len() as u32;
+        cfg.pButtons = buttons.as_ptr();
+        cfg.nDefaultButton = HIDE;
+        cfg.pfCallback = Some(follow_progress);
+        cfg.lpCallbackData = &following as *const Following as isize;
+        cfg.cxWidth = 240; // dialog units: room for the whole line
+        show(&cfg, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        if !main_icon.is_null() {
+            DestroyIcon(main_icon);
+        }
     }
 }
 

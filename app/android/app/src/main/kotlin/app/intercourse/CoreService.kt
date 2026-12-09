@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import org.json.JSONObject
 import java.io.File
@@ -126,6 +127,7 @@ class CoreService : Service() {
                 refreshStatus()
             }
             "FileOffer" -> if (!MainActivity.visible && v != null) Notes.fileOffer(this, v)
+            "TransferProgress" -> v?.let { transferProgress(it) }
             "TransferFinished" -> v?.let { transferFinished(it) }
             "DeviceOnline", "DeviceOffline", "Unpaired" -> refreshStatus()
             "CameraWanted" -> v?.let { Cameras.wanted(this, it) }
@@ -163,10 +165,36 @@ class CoreService : Service() {
         }
     }
 
+    /** When each transfer's first progress came, and when its notification was last updated. */
+    private val transferSeen = HashMap<Long, Long>()
+    private val transferPosted = HashMap<Long, Long>()
+
+    /** A progress notification for transfers that take more than a moment. */
+    private fun transferProgress(v: JSONObject) {
+        val id = v.getLong("transfer_id")
+        val done = v.getLong("done_bytes")
+        val total = v.getLong("total_bytes")
+        val now = SystemClock.elapsedRealtime()
+        val first = transferSeen.getOrPut(id) { now }
+        val last = transferPosted[id]
+        if (last == null && (done >= total || now - first < 1000)) return // quick: only the result shows
+        if (last != null && now - last < 500 && done < total) return // Android drops faster updates
+        transferPosted[id] = now
+        Notes.progress(this, id, deviceName(v), v.getBoolean("incoming"), done, total)
+    }
+
+    /** Transfer events name the device (not its id). */
+    private fun deviceName(v: JSONObject): String {
+        val d = v.optString("device")
+        return CoreHub.names[d] ?: d.ifBlank { "your device" }
+    }
+
     private fun transferFinished(v: JSONObject) {
         val id = v.getLong("transfer_id")
         Notes.cancel(this, Notes.offerId(id))
-        val from = CoreHub.names[v.getString("device")] ?: "your device"
+        transferSeen.remove(id)
+        if (transferPosted.remove(id) != null) Notes.cancel(this, Notes.doneId(id))
+        val from = deviceName(v)
         val incoming = v.getBoolean("incoming")
         if (!v.getBoolean("ok")) {
             if (!MainActivity.visible) {

@@ -19,6 +19,7 @@ object Notes {
     private const val CH_FILES = "files"
     private const val CH_CAMERA = "camera"
     private const val CH_SCREEN = "screen"
+    private const val CH_PROGRESS = "transfers"
     const val ID_STATUS = 1
     const val ID_CAMERA = 2
     const val ID_SCREEN = 3
@@ -44,6 +45,10 @@ object Notes {
                 },
                 NotificationChannel(CH_FILES, "Received files", NotificationManager.IMPORTANCE_DEFAULT).apply {
                     description = "Files that arrived from your other devices."
+                },
+                NotificationChannel(CH_PROGRESS, "File transfers", NotificationManager.IMPORTANCE_LOW).apply {
+                    description = "Shows how far a file being sent or received has got."
+                    setShowBadge(false)
                 },
                 NotificationChannel(CH_CAMERA, "Camera in use", NotificationManager.IMPORTANCE_LOW).apply {
                     description = "Shows while a PC uses this phone's camera and mic, with a Stop button."
@@ -208,6 +213,27 @@ object Notes {
             .setContentText(name)
             .setContentIntent(pi)
             .setAutoCancel(true)
+            .build()
+        nm(ctx).notify(doneId(transferId), n)
+    }
+
+    /** "Receiving from Desktop", with a progress bar. Uses the id of the result notification, which replaces it. */
+    fun progress(ctx: Context, transferId: Long, name: String, incoming: Boolean, done: Long, total: Long) {
+        val percent = (done * 100 / total.coerceAtLeast(1)).toInt().coerceIn(0, 100)
+        val title = if (incoming) "Receiving from $name" else "Sending to $name"
+        val text = if (!incoming && done >= total) {
+            "Waiting for $name to finish saving…"
+        } else {
+            "${sizeText(done)} of ${sizeText(total)}"
+        }
+        val n = base(ctx, CH_PROGRESS)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setProgress(100, percent, false)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+            .setCategory(Notification.CATEGORY_PROGRESS)
             .build()
         nm(ctx).notify(doneId(transferId), n)
     }

@@ -5,12 +5,13 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use ic_app::{daemon, ipc};
 use ic_core::{human_bytes, Node};
-use ic_platform_windows::{dialogs, Tray, TrayAction, TrayDevice, TrayState};
+use ic_platform_windows::dialogs::{self, ProgressView};
+use ic_platform_windows::{Tray, TrayAction, TrayDevice, TrayState};
 use ic_proto::ipc::{DeviceView, FileOfferInfo, NodeEvent, PairPrompt};
 use ic_proto::ScreenOpts;
 use tokio::sync::broadcast::error::RecvError;
@@ -193,6 +194,57 @@ struct Progress {
     incoming: bool,
     done: u64,
     total: u64,
+    /// When the first progress came, and how much was done then (for the speed).
+    since: (Instant, u64),
+    /// The progress window, once the transfer has run long enough to need one.
+    window: Option<Arc<Mutex<ProgressView>>>,
+}
+
+/// A transfer still going this long after its first progress gets a window
+/// (quick ones only get the notification at the end).
+const WINDOW_AFTER: Duration = Duration::from_millis(1200);
+
+impl Progress {
+    fn heading(&self) -> String {
+        if self.incoming {
+            format!("Receiving from {}", self.device)
+        } else {
+            format!("Sending to {}", self.device)
+        }
+    }
+
+    fn view(&self) -> ProgressView {
+        let percent = (self.done.saturating_mul(100) / self.total.max(1)).min(100) as u32;
+        let line = if !self.incoming && self.done >= self.total {
+            format!("Waiting for {} to finish saving\u{2026}", self.device)
+        } else {
+            let secs = self.since.0.elapsed().as_secs_f64();
+            let rate = (secs >= 1.0).then(|| self.done.saturating_sub(self.since.1) as f64 / secs);
+            progress_line(self.done, self.total, rate)
+        };
+        ProgressView { percent, line, finished: false }
+    }
+}
+
+/// "12.0 MB of 450.0 MB · 8.2 MB/s · about 40 seconds left" (`rate` in bytes
+/// per second, when known).
+fn progress_line(done: u64, total: u64, rate: Option<f64>) -> String {
+    let mut line = format!("{} of {}", human_bytes(done), human_bytes(total));
+    if let Some(rate) = rate.filter(|r| *r >= 1.0) {
+        let left = total.saturating_sub(done) as f64 / rate;
+        line.push_str(&format!(" \u{b7} {}/s \u{b7} {}", human_bytes(rate as u64), time_left(left)));
+    }
+    line
+}
+
+fn time_left(secs: f64) -> String {
+    match secs.round() as u64 {
+        0..=4 => "a few seconds left".into(),
+        s @ 5..=59 => format!("about {s} seconds left"),
+        60..=89 => "about a minute left".into(),
+        s @ 90..=3599 => format!("about {} minutes left", (s + 30) / 60),
+        s => format!("about {} h {} min left", s / 3600, (s % 3600) / 60),
+    }
 }
 
 struct Inner {
@@ -323,11 +375,32 @@ impl App {
             }
             NodeEvent::FileOffer(offer) => self.ask_files(offer),
             NodeEvent::TransferProgress { transfer_id, device, incoming, done_bytes, total_bytes } => {
-                let p = Progress { device, incoming, done: done_bytes, total: total_bytes };
-                self.transfers.lock().unwrap().insert(transfer_id, p);
+                let mut all = self.transfers.lock().unwrap();
+                let p = all.entry(transfer_id).or_insert_with(|| Progress {
+                    device,
+                    incoming,
+                    done: done_bytes,
+                    total: total_bytes,
+                    since: (Instant::now(), done_bytes),
+                    window: None,
+                });
+                p.done = done_bytes;
+                p.total = total_bytes;
+                if p.window.is_none() && p.done < p.total && p.since.0.elapsed() >= WINDOW_AFTER {
+                    let view = Arc::new(Mutex::new(p.view()));
+                    p.window = Some(view.clone());
+                    let heading = p.heading();
+                    std::thread::spawn(move || dialogs::progress(&heading, &heading, view));
+                }
+                if let Some(window) = &p.window {
+                    *window.lock().unwrap() = p.view();
+                }
             }
             NodeEvent::TransferFinished { transfer_id, device, incoming, ok, message, saved_to } => {
-                self.transfers.lock().unwrap().remove(&transfer_id);
+                let ended = self.transfers.lock().unwrap().remove(&transfer_id);
+                if let Some(window) = ended.and_then(|p| p.window) {
+                    window.lock().unwrap().finished = true;
+                }
                 self.close_prompt(Prompt::Files(transfer_id));
                 let (title, open) = match (incoming, ok) {
                     (true, true) => (format!("Received from {device}"), saved_to.map(PathBuf::from)),
@@ -632,5 +705,39 @@ impl App {
             let _ = child.kill();
             std::thread::spawn(move || child.wait());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_reads_well() {
+        const MB: u64 = 1024 * 1024;
+        assert_eq!(progress_line(12 * MB, 450 * MB, None), "12.0 MB of 450.0 MB");
+        assert_eq!(
+            progress_line(50 * MB, 450 * MB, Some(10.0 * MB as f64)),
+            "50.0 MB of 450.0 MB \u{b7} 10.0 MB/s \u{b7} about 40 seconds left"
+        );
+        assert_eq!(time_left(2.0), "a few seconds left");
+        assert_eq!(time_left(75.0), "about a minute left");
+        assert_eq!(time_left(600.0), "about 10 minutes left");
+        assert_eq!(time_left(4000.0), "about 1 h 6 min left");
+    }
+
+    #[test]
+    fn a_sender_waits_for_the_receiver_at_the_end() {
+        let p = Progress {
+            device: "Pixel".into(),
+            incoming: false,
+            done: 10,
+            total: 10,
+            since: (Instant::now(), 0),
+            window: None,
+        };
+        assert_eq!(p.heading(), "Sending to Pixel");
+        let v = p.view();
+        assert_eq!((v.percent, v.line.as_str()), (100, "Waiting for Pixel to finish saving\u{2026}"));
     }
 }

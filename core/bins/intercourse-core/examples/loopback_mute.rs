@@ -18,7 +18,8 @@ fn main() -> anyhow::Result<()> {
         let ch = format.channels.max(1) as usize;
         for frame in out.chunks_mut(ch) {
             let s = (phase.sin() * 1500.0) as i16; // quiet
-            phase = (phase + 2.0 * std::f32::consts::PI * 440.0 / format.rate as f32) % (2.0 * std::f32::consts::PI);
+            phase = (phase + 2.0 * std::f32::consts::PI * 440.0 / format.rate as f32)
+                % (2.0 * std::f32::consts::PI);
             frame.fill(s);
         }
     }))?;
