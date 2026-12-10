@@ -19,8 +19,20 @@
 //! controlled PC's own mouse moves ([`LocalInput::Active`]), the controlling
 //! device's mouse goes back to it ([`Msg::InputTakenBack`]); and a PC whose
 //! mouse is on a device that starts controlling it takes its mouse back first.
+//!
+//! Keyboards follow the pointer: whichever device the pointer was last used
+//! on (its own mouse moved it, or another device's cursor came to it) tells
+//! the PCs ([`Msg::InputFocus`]), and their keyboards type there while their
+//! mice stay home ([`InputCapture::set_keys_away`]). Using a PC's own mouse
+//! brings the pointer, and so the typing, back to it.
+//!
+//! Games hold the pointer: they hide it and keep it in place, and turn the
+//! view by how far the mouse moves. When an app on a controlled device does
+//! that ([`InputInjector::pointer_held`]), the controlling device sends motion
+//! instead of positions ([`datagram::motion`]), and the screen's edges don't
+//! lead anywhere until the app lets go ([`Msg::InputHeld`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -35,6 +47,10 @@ use crate::node::Node;
 /// The same notice for the same device at most this often.
 const NOTICE_EVERY: Duration = Duration::from_secs(4);
 
+/// While controlled: whether an app holds the pointer is checked at most
+/// this often, as moves come in.
+const HELD_EVERY: Duration = Duration::from_millis(100);
+
 /// The platform side of the controlling PC: low-level input hooks.
 pub trait InputCapture: Send + Sync {
     /// `true`: take the mouse and keyboard (local input stops moving things
@@ -43,6 +59,13 @@ pub trait InputCapture: Send + Sync {
     fn set_captured(&self, captured: bool, at: Option<(i32, i32)>);
     /// This device's whole desktop (all monitors): left, top, width, height.
     fn screen(&self) -> (i32, i32, u32, u32);
+    /// `true`: this PC's keyboard types on another device (where the pointer
+    /// is) while its mouse stays here: keys come as [`LocalInput::Key`], and
+    /// the next real use of the mouse as [`LocalInput::Active`]. `false`: it
+    /// types here again.
+    fn set_keys_away(&self, away: bool) {
+        let _ = away;
+    }
 }
 
 /// The platform side of a controlled device: puts input into the system.
@@ -50,6 +73,16 @@ pub trait InputInjector: Send + Sync {
     /// Ok, or why this device can't be controlled now ("turn on ... first").
     fn ready(&self) -> Result<()>;
     fn inject(&self, ev: &InputEvent);
+    /// Whether an app here holds the pointer now: hides it and keeps it in
+    /// place, like a game turning its view with the mouse. It then gets
+    /// [`InputEvent::MoveBy`]. Devices that can't tell: never.
+    fn pointer_held(&self) -> bool {
+        false
+    }
+    /// Where the cursor is on this screen (pixels), if known.
+    fn cursor_at(&self) -> Option<(u32, u32)> {
+        None
+    }
 }
 
 /// What the capture reports.
@@ -81,7 +114,8 @@ pub enum LocalInput {
     },
     Hotkey(Hotkey),
     /// Not captured: this PC's own mouse was used while another device's
-    /// cursor was here (reported once each time that device takes control).
+    /// cursor was here, or while this keyboard typed elsewhere (reported
+    /// once each time either starts).
     Active,
 }
 
@@ -106,6 +140,15 @@ pub(crate) struct InputState {
     remote: Option<Remote>,
     /// Who controls this device, and the newest pointer datagram from them.
     controlled_by: Option<(String, u32)>,
+    /// While controlled: whether the controlling device was told an app here
+    /// holds the pointer, and when that was last checked.
+    held_told: bool,
+    held_checked: Option<Instant>,
+    /// Where this PC's keyboard types while its mouse is home: the device the
+    /// pointer was last used on, when that isn't this one.
+    typing_to: Option<String>,
+    /// Keys down there (let go when the typing moves).
+    typed_down: HashSet<u16>,
     /// The last notice about each device, and when: not repeated too often.
     notices: HashMap<String, (String, Instant)>,
 }
@@ -119,6 +162,14 @@ struct Remote {
     /// Its pixels per local pixel.
     speed: f64,
     seq: u32,
+    /// An app there holds the pointer: send motion, and the edges are walls.
+    held: bool,
+}
+
+/// What a move of the mouse does on the other screen.
+enum Next {
+    Send(String, Bytes),
+    Cross { right: bool, from: String, frac: f64 },
 }
 
 /// Where the cursor appears on a device.
@@ -196,6 +247,7 @@ impl Node {
             row: self.row(),
             controlling: s.remote.as_ref().map(|r| r.device.clone()),
             controlled_by: s.controlled_by.as_ref().map(|c| c.0.clone()),
+            typing_to: s.typing_to.clone(),
         }
     }
 
@@ -222,7 +274,10 @@ impl Node {
         let me = self.inner.identity.id.clone();
         let current = self.inner.input.lock().unwrap().remote.as_ref().map(|r| r.device.clone());
         match (ev, current) {
-            (LocalInput::Active, _) => self.take_back_control(),
+            (LocalInput::Active, _) => {
+                self.take_back_control();
+                self.claim_pointer(None);
+            }
             (LocalInput::Edge { right, frac }, None) => {
                 if let Some(to) = self.neighbour(&me, right) {
                     self.go_to(&to, Arrive::Edge { left: right, frac: f64::from(frac) / 1000.0 });
@@ -230,7 +285,7 @@ impl Node {
             }
             (LocalInput::Edge { .. }, Some(_)) => {}
             (LocalInput::Hotkey(Hotkey::Home), Some(_)) => self.go_home(None),
-            (LocalInput::Hotkey(Hotkey::Home), None) => {}
+            (LocalInput::Hotkey(Hotkey::Home), None) => self.claim_pointer(None),
             (LocalInput::Hotkey(dir), current) => {
                 let from = current.unwrap_or_else(|| me.clone());
                 match self.neighbour(&from, dir == Hotkey::Right) {
@@ -247,8 +302,96 @@ impl Node {
             (LocalInput::Key { key, down, text }, Some(d)) => {
                 self.send_input(&d, Msg::InputKey { key, down, text })
             }
+            // The mouse is home but the pointer was last used elsewhere.
+            (LocalInput::Key { key, down, text }, None) => self.type_away(key, down, text),
             // Captured input arriving after the mouse came home: ignore.
             (_, None) => {}
+        }
+    }
+
+    /// The pointer is on this device now: its keyboard types here, and so do
+    /// the other PCs' (each is told, if this device lets it control it).
+    /// `except`: the device whose cursor just came here (its keyboard came
+    /// with it).
+    fn claim_pointer(&self, except: Option<&str>) {
+        self.type_here();
+        let me = self.inner.identity.id.clone();
+        for id in self.row() {
+            if id == me || except == Some(id.as_str()) {
+                continue;
+            }
+            // Phones have no keyboard to send; devices not allowed to
+            // control this one would be refused.
+            let phone = self.peer_platform(&id) == Some(Platform::Android);
+            if phone || !self.permissions(&id).is_some_and(|p| p.control) {
+                continue;
+            }
+            self.send_input_quiet(&id, Msg::InputFocus);
+        }
+    }
+
+    /// This keyboard types here again (the pointer is here).
+    fn type_here(&self) {
+        let (capture, to, keys) = {
+            let mut s = self.inner.input.lock().unwrap();
+            let Some(to) = s.typing_to.take() else { return };
+            (s.capture.clone(), to, std::mem::take(&mut s.typed_down))
+        };
+        for key in keys {
+            self.send_input_quiet(&to, Msg::InputKey { key, down: false, text: None });
+        }
+        if let Some(c) = capture {
+            c.set_keys_away(false);
+        }
+        info!("this keyboard types here again");
+        self.emit(NodeEvent::Control(self.control_info()));
+    }
+
+    /// The pointer is on `peer` now (its own mouse moved it, or a device's
+    /// cursor came to it): this PC's keyboard types there.
+    fn pointer_went_to(&self, peer: &str) {
+        if !self.row().iter().any(|d| d == peer) {
+            return; // not reachable with the mouse from here
+        }
+        let (capture, old, keys) = {
+            let mut s = self.inner.input.lock().unwrap();
+            // Devices without a keyboard to send (phones) don't follow.
+            let Some(capture) = s.capture.clone() else { return };
+            if s.typing_to.as_deref() == Some(peer) {
+                return;
+            }
+            let old = s.typing_to.replace(peer.to_string());
+            (capture, old, std::mem::take(&mut s.typed_down))
+        };
+        if let Some(old) = old {
+            for key in keys {
+                self.send_input_quiet(&old, Msg::InputKey { key, down: false, text: None });
+            }
+        }
+        capture.set_keys_away(true);
+        info!("the pointer is on {}: this keyboard types there", self.peer_name(peer));
+        self.emit(NodeEvent::Control(self.control_info()));
+    }
+
+    /// A key on this keyboard while the pointer is on another device.
+    fn type_away(&self, key: u16, down: bool, text: Option<String>) {
+        let to = {
+            let mut s = self.inner.input.lock().unwrap();
+            let Some(to) = s.typing_to.clone() else { return };
+            if down {
+                s.typed_down.insert(key);
+            } else {
+                s.typed_down.remove(&key);
+            }
+            to
+        };
+        match self.session_tx(&to) {
+            Some(tx) => {
+                if tx.try_send(Msg::InputKey { key, down, text }).is_err() {
+                    debug!("a key for {} dropped: queue full", self.peer_name(&to));
+                }
+            }
+            None => self.type_here(),
         }
     }
 
@@ -286,6 +429,8 @@ impl Node {
         if let Some(why) = self.cant_enter(to) {
             return self.notice(to, why);
         }
+        // The whole keyboard goes with the mouse now.
+        self.type_here();
         let (capture, previous, entered) = {
             let mut s = self.inner.input.lock().unwrap();
             let Some(&screen) = s.screens.get(to) else { return };
@@ -298,7 +443,7 @@ impl Node {
             };
             let speed = f64::from(screen.scale_pct.max(10)) / f64::from(local_scale.max(10));
             let previous = s.remote.take().map(|r| r.device);
-            s.remote = Some(Remote { device: to.to_string(), screen, x, y, speed, seq: 0 });
+            s.remote = Some(Remote { device: to.to_string(), screen, x, y, speed, seq: 0, held: false });
             (s.capture.clone(), previous, (x as u32, y as u32))
         };
         if let Some(p) = &previous {
@@ -314,12 +459,21 @@ impl Node {
         self.emit(NodeEvent::Control(self.control_info()));
     }
 
-    /// Gives the mouse and keyboard back to this PC: at the edge facing the
-    /// device it was on (`frac` of the way down), or in the middle.
+    /// Gives the mouse and keyboard back to this PC (see [`Node::return_home`]),
+    /// where the pointer now is: the other PCs' keyboards type here too.
     fn go_home(&self, edge: Option<f64>) {
+        if self.return_home(edge) {
+            self.claim_pointer(None);
+        }
+    }
+
+    /// Gives the mouse and keyboard back to this PC: at the edge facing the
+    /// device it was on (`frac` of the way down), or in the middle. False if
+    /// they were home already.
+    fn return_home(&self, edge: Option<f64>) -> bool {
         let (capture, left) = {
             let mut s = self.inner.input.lock().unwrap();
-            let Some(r) = s.remote.take() else { return };
+            let Some(r) = s.remote.take() else { return false };
             (s.capture.clone(), r.device)
         };
         self.send_input_quiet(&left, Msg::InputLeave);
@@ -339,6 +493,7 @@ impl Node {
         }
         info!("mouse and keyboard back home");
         self.emit(NodeEvent::Control(self.control_info()));
+        true
     }
 
     fn send_input_quiet(&self, device: &str, msg: Msg) {
@@ -355,27 +510,16 @@ impl Node {
     }
 
     fn remote_move(&self, dx: i32, dy: i32) {
-        enum Next {
-            Send(String, Bytes),
-            Cross { right: bool, from: String, frac: f64 },
-        }
         let next = {
             let mut s = self.inner.input.lock().unwrap();
             let Some(r) = s.remote.as_mut() else { return };
-            let (w, h) = (f64::from(r.screen.width.max(1)), f64::from(r.screen.height.max(1)));
-            r.x += f64::from(dx) * r.speed;
-            r.y = (r.y + f64::from(dy) * r.speed).clamp(0.0, h - 1.0);
-            let frac = r.y / (h - 1.0).max(1.0);
-            if r.x < 0.0 {
-                r.x = 0.0;
-                Next::Cross { right: false, from: r.device.clone(), frac }
-            } else if r.x > w - 1.0 {
-                r.x = w - 1.0;
-                Next::Cross { right: true, from: r.device.clone(), frac }
-            } else {
+            if r.held {
+                // A game there turns with the mouse: how far, not where.
                 r.seq = r.seq.wrapping_add(1);
-                let d = datagram::pointer(r.seq, r.x as u32, r.y as u32);
+                let d = datagram::motion(r.seq, dx, dy);
                 Next::Send(r.device.clone(), Bytes::copy_from_slice(&d))
+            } else {
+                Self::position(r, dx, dy)
             }
         };
         match next {
@@ -393,6 +537,26 @@ impl Node {
                 },
                 None => {} // the end of the row: stay at the edge
             },
+        }
+    }
+
+    /// Moves the cursor on the other screen: a pointer datagram to send, or
+    /// the edge it crossed.
+    fn position(r: &mut Remote, dx: i32, dy: i32) -> Next {
+        let (w, h) = (f64::from(r.screen.width.max(1)), f64::from(r.screen.height.max(1)));
+        r.x += f64::from(dx) * r.speed;
+        r.y = (r.y + f64::from(dy) * r.speed).clamp(0.0, h - 1.0);
+        let frac = r.y / (h - 1.0).max(1.0);
+        if r.x < 0.0 {
+            r.x = 0.0;
+            Next::Cross { right: false, from: r.device.clone(), frac }
+        } else if r.x > w - 1.0 {
+            r.x = w - 1.0;
+            Next::Cross { right: true, from: r.device.clone(), frac }
+        } else {
+            r.seq = r.seq.wrapping_add(1);
+            let d = datagram::pointer(r.seq, r.x as u32, r.y as u32);
+            Next::Send(r.device.clone(), Bytes::copy_from_slice(&d))
         }
     }
 
@@ -424,10 +588,12 @@ impl Node {
                     let ours_there =
                         self.inner.input.lock().unwrap().remote.as_ref().is_some_and(|r| r.device == peer);
                     if ours_there {
-                        self.go_home(None);
+                        self.return_home(None);
                     }
                     let previous = {
                         let mut s = self.inner.input.lock().unwrap();
+                        s.held_told = false;
+                        s.held_checked = None;
                         s.controlled_by.replace((peer.to_string(), 0)).map(|c| c.0)
                     };
                     if previous.as_deref() != Some(peer) {
@@ -438,13 +604,37 @@ impl Node {
                     }
                     injector.inject(&InputEvent::Enter { x, y });
                     self.emit(NodeEvent::Control(self.control_info()));
+                    // The pointer is here now: keyboards type here.
+                    self.claim_pointer(Some(peer));
                 }
                 Err(message) => self.send_input_quiet(peer, Msg::InputRefused { message }),
             },
             Msg::InputLeave => self.release_control(peer),
             Msg::InputButton { button, down } => self.inject_from(peer, InputEvent::Button { button, down }),
             Msg::InputWheel { dx, dy } => self.inject_from(peer, InputEvent::Wheel { dx, dy }),
-            Msg::InputKey { key, down, text } => self.inject_from(peer, InputEvent::Key { key, down, text }),
+            Msg::InputKey { key, down, text } => self.key_from(peer, InputEvent::Key { key, down, text }),
+            Msg::InputFocus => self.pointer_went_to(peer),
+            Msg::InputHeld { held, x, y } => {
+                let changed = {
+                    let mut s = self.inner.input.lock().unwrap();
+                    match s.remote.as_mut().filter(|r| r.device == peer && r.held != held) {
+                        Some(r) => {
+                            r.held = held;
+                            if !held {
+                                // Carry on from where the app left the cursor.
+                                r.x = f64::from(x.min(r.screen.width.saturating_sub(1)));
+                                r.y = f64::from(y.min(r.screen.height.saturating_sub(1)));
+                            }
+                            true
+                        }
+                        None => false,
+                    }
+                };
+                if changed {
+                    let what = if held { "holds" } else { "let go of" };
+                    info!("an app on {} {what} the pointer", self.peer_name(peer));
+                }
+            }
             Msg::InputRefused { message } => {
                 let here = self.inner.input.lock().unwrap().remote.as_ref().is_some_and(|r| r.device == peer);
                 if here {
@@ -463,7 +653,8 @@ impl Node {
                 };
                 if let Some(frac) = frac {
                     info!("{} is using its own mouse", self.peer_name(peer));
-                    self.go_home(Some(frac.clamp(0.0, 1.0)));
+                    // The pointer stays there: it says so next (`InputFocus`).
+                    self.return_home(Some(frac.clamp(0.0, 1.0)));
                 }
             }
             _ => {}
@@ -508,6 +699,27 @@ impl Node {
         }
     }
 
+    /// A key from the device controlling this one, or from a PC whose
+    /// keyboard follows the pointer here.
+    fn key_from(&self, peer: &str, ev: InputEvent) {
+        let (controller, injector) = {
+            let s = self.inner.input.lock().unwrap();
+            let controller = s.controlled_by.as_ref().is_some_and(|c| c.0 == peer);
+            // This device's own mouse is on another device: so is the typing.
+            if !controller && s.remote.is_some() {
+                return;
+            }
+            (controller, s.injector.clone())
+        };
+        if controller {
+            return self.inject_from(peer, ev);
+        }
+        let Some(injector) = injector else { return };
+        if self.permissions(peer).is_some_and(|p| p.control) && injector.ready().is_ok() {
+            injector.inject(&ev);
+        }
+    }
+
     /// A pointer datagram: where the controlling device's cursor is now.
     pub(crate) fn on_pointer(&self, peer: &str, seq: u32, x: u32, y: u32) {
         let injector = {
@@ -522,6 +734,43 @@ impl Node {
         };
         if let Some(i) = injector {
             i.inject(&InputEvent::Move { x, y });
+            self.check_held(peer, &i);
+        }
+    }
+
+    /// A motion datagram: how far the controlling device's mouse moved, while
+    /// an app here holds the pointer. Each counts, whatever its order.
+    pub(crate) fn on_motion(&self, peer: &str, dx: i32, dy: i32) {
+        let injector = {
+            let s = self.inner.input.lock().unwrap();
+            if s.controlled_by.as_ref().is_none_or(|c| c.0 != peer) {
+                return;
+            }
+            s.injector.clone()
+        };
+        if let Some(i) = injector {
+            i.inject(&InputEvent::MoveBy { dx, dy });
+            self.check_held(peer, &i);
+        }
+    }
+
+    /// Tells the controlling device when an app here takes hold of the
+    /// pointer or lets go (checked as moves come in, now and then).
+    fn check_held(&self, peer: &str, injector: &Arc<dyn InputInjector>) {
+        {
+            let mut s = self.inner.input.lock().unwrap();
+            let now = Instant::now();
+            if s.held_checked.is_some_and(|t| now - t < HELD_EVERY) {
+                return;
+            }
+            s.held_checked = Some(now);
+        }
+        let held = injector.pointer_held();
+        let told = std::mem::replace(&mut self.inner.input.lock().unwrap().held_told, held);
+        if held != told {
+            let (x, y) = injector.cursor_at().unwrap_or((0, 0));
+            info!("an app here {} the pointer", if held { "holds" } else { "let go of" });
+            self.send_input_quiet(peer, Msg::InputHeld { held, x, y });
         }
     }
 
@@ -532,6 +781,8 @@ impl Node {
                 return;
             }
             s.controlled_by = None;
+            s.held_told = false;
+            s.held_checked = None;
             s.injector.clone()
         };
         if let Some(i) = injector {
@@ -553,18 +804,31 @@ impl Node {
 
     /// A device locked (or a phone's screen went off): the cursor leaves it.
     pub(crate) fn input_peer_state(&self, peer: &str, state: &ic_proto::DeviceState) {
-        let here = self.inner.input.lock().unwrap().remote.as_ref().is_some_and(|r| r.device == peer);
         let phone = self.peer_platform(peer) == Some(Platform::Android);
-        if here && (state.locked || (phone && !state.screen_on)) {
+        if !(state.locked || (phone && !state.screen_on)) {
+            return;
+        }
+        let (here, typing) = {
+            let s = self.inner.input.lock().unwrap();
+            (s.remote.as_ref().is_some_and(|r| r.device == peer), s.typing_to.as_deref() == Some(peer))
+        };
+        if here {
             self.go_home(None);
             self.notice(peer, format!("{} locked, so the mouse came back.", self.peer_name(peer)));
+        } else if typing {
+            self.type_here();
         }
     }
 
     pub(crate) fn input_peer_gone(&self, peer: &str) {
-        let here = self.inner.input.lock().unwrap().remote.as_ref().is_some_and(|r| r.device == peer);
+        let (here, typing) = {
+            let s = self.inner.input.lock().unwrap();
+            (s.remote.as_ref().is_some_and(|r| r.device == peer), s.typing_to.as_deref() == Some(peer))
+        };
         if here {
             self.go_home(None);
+        } else if typing {
+            self.type_here();
         }
         self.release_control(peer);
         self.inner.input.lock().unwrap().screens.remove(peer);
@@ -573,8 +837,9 @@ impl Node {
     pub(crate) fn input_shutdown(&self) {
         let remote = self.inner.input.lock().unwrap().remote.is_some();
         if remote {
-            self.go_home(None);
+            self.return_home(None);
         }
+        self.type_here();
         let by = self.inner.input.lock().unwrap().controlled_by.as_ref().map(|c| c.0.clone());
         if let Some(by) = by {
             self.release_control(&by);

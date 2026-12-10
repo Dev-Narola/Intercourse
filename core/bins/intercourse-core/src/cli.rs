@@ -426,10 +426,11 @@ fn print_event(e: &NodeEvent) {
             Some(id) => println!("sound     plays on {}", short(id)),
             None => println!("sound     plays here"),
         },
-        NodeEvent::Control(c) => match (&c.controlling, &c.controlled_by) {
-            (Some(id), _) => println!("mouse     controls {}", short(id)),
-            (None, Some(id)) => println!("mouse     controlled by {}", short(id)),
-            (None, None) => println!("mouse     here"),
+        NodeEvent::Control(c) => match (&c.controlling, &c.controlled_by, &c.typing_to) {
+            (Some(id), _, _) => println!("mouse     controls {}", short(id)),
+            (None, Some(id), _) => println!("mouse     controlled by {}", short(id)),
+            (None, None, Some(id)) => println!("mouse     here; the keyboard types on {}", short(id)),
+            (None, None, None) => println!("mouse     here"),
         },
         NodeEvent::ControlNotice { message, .. } => println!("mouse     {message}"),
         NodeEvent::ScreenWanted { name, opts: Some(_), .. } => {
@@ -474,6 +475,8 @@ pub async fn layout(ipc: &str, row: &[String]) -> Result<()> {
     }
     if let Some(id) = &info.controlling {
         println!("The mouse and keyboard are on {} now.", name(id));
+    } else if let Some(id) = &info.typing_to {
+        println!("The keyboard types on {} now (the pointer was last used there).", name(id));
     }
     Ok(())
 }

@@ -312,6 +312,7 @@ impl App {
             row: control.row,
             controlling: control.controlling.as_ref().map(name_of),
             controlled_by: control.controlled_by.as_ref().map(name_of),
+            typing_to: control.typing_to.as_ref().map(name_of),
             sharing_with: self.node.screen_shared_with(),
             paired: devices.iter().filter(|d| d.paired).map(tray_device).collect(),
             nearby: devices.iter().filter(|d| !d.paired).map(tray_device).collect(),

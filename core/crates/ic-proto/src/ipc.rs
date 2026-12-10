@@ -81,6 +81,9 @@ pub struct ControlInfo {
     pub controlling: Option<String>,
     /// The device whose mouse and keyboard control this one now, if any.
     pub controlled_by: Option<String>,
+    /// The device where the pointer is, while this one's keyboard types
+    /// there (its mouse is here; the pointer was last used there).
+    pub typing_to: Option<String>,
 }
 
 /// What a viewer receives after `IpcRequest::WatchCamera` or `WatchScreen`.
@@ -384,6 +387,7 @@ mod tests {
                 row: vec!["a".into(), "b".into()],
                 controlling: Some("b".into()),
                 controlled_by: None,
+                typing_to: Some("b".into()),
             }),
             IpcReply::Event(NodeEvent::ControlNotice { device: "b".into(), message: "Unlock it".into() }),
         ];

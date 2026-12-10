@@ -306,6 +306,12 @@ pub enum InputEvent {
     },
     /// The cursor left: release whatever is held.
     Leave,
+    /// An app here holds the pointer (a game turning its view): the mouse
+    /// moved this far (the controlling device's pixels).
+    MoveBy {
+        dx: i32,
+        dy: i32,
+    },
 }
 
 /// Video frames on a video stream: a 13-byte header (data length `u32` LE,
@@ -451,6 +457,19 @@ pub enum Msg {
     /// My own mouse was just used here while yours was on my screen: yours
     /// goes back to you, so the two of us never send ours to each other.
     InputTakenBack,
+    /// The pointer is on my screen now (my own mouse moved it, or another
+    /// device's came here): what's typed on your keyboard comes to me
+    /// (`InputKey`), until another device says the same.
+    InputFocus,
+    /// While your cursor is on my screen: an app here took hold of the
+    /// pointer (a game turning its view with the mouse), so send how far the
+    /// mouse moves (motion datagrams) instead of where it is, and the edges
+    /// don't lead anywhere; or it let go, with the cursor at (x, y).
+    InputHeld {
+        held: bool,
+        x: u32,
+        y: u32,
+    },
 }
 
 /// Raw PCM: signed 16-bit little-endian, interleaved.
@@ -514,6 +533,31 @@ pub mod datagram {
         }
         let word = |i: usize| u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
         Some((word(1), word(5), word(9)))
+    }
+
+    /// How far the mouse moved, while an app on the controlled device holds
+    /// the pointer (`Msg::InputHeld`). A lost one is a tiny jump.
+    pub const MOTION: u8 = 3;
+    /// kind, sequence number (`u32` LE), dx, dy (`i32` LE each)
+    pub const MOTION_LEN: usize = 13;
+
+    pub fn motion(seq: u32, dx: i32, dy: i32) -> [u8; MOTION_LEN] {
+        let mut d = [0u8; MOTION_LEN];
+        d[0] = MOTION;
+        d[1..5].copy_from_slice(&seq.to_le_bytes());
+        d[5..9].copy_from_slice(&dx.to_le_bytes());
+        d[9..].copy_from_slice(&dy.to_le_bytes());
+        d
+    }
+
+    /// `(seq, dx, dy)` of a motion datagram.
+    pub fn parse_motion(d: &[u8]) -> Option<(u32, i32, i32)> {
+        let d: &[u8; MOTION_LEN] = d.try_into().ok()?;
+        if d[0] != MOTION {
+            return None;
+        }
+        let word = |i: usize| [d[i], d[i + 1], d[i + 2], d[i + 3]];
+        Some((u32::from_le_bytes(word(1)), i32::from_le_bytes(word(5)), i32::from_le_bytes(word(9))))
     }
 }
 
@@ -587,6 +631,8 @@ mod tests {
             Msg::InputLeave,
             Msg::InputRefused { message: "no".into() },
             Msg::InputTakenBack,
+            Msg::InputFocus,
+            Msg::InputHeld { held: false, x: 640, y: 400 },
         ];
         for m in msgs {
             let bytes = encode(&m).unwrap();
@@ -602,6 +648,10 @@ mod tests {
         assert_eq!(datagram::parse_pointer(&d[..12]), None);
         assert_eq!(datagram::parse_pointer(&datagram::audio(1, 2, &[0; 4])[..]), None);
         assert!(datagram::parse_audio(&d).is_none());
+        let m = datagram::motion(8, -12, 30);
+        assert_eq!(datagram::parse_motion(&m), Some((8, -12, 30)));
+        assert_eq!(datagram::parse_pointer(&m), None, "older versions skip motion");
+        assert_eq!(datagram::parse_motion(&d), None);
         // The phone app gets input events as JSON.
         let ev = InputEvent::Key { key: 0x28, down: true, text: Some("\n".into()) };
         assert_eq!(serde_json::to_string(&ev).unwrap(), r#"{"Key":{"key":40,"down":true,"text":"\n"}}"#);

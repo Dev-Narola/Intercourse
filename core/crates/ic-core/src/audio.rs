@@ -369,6 +369,10 @@ impl Node {
                 self.on_pointer(&peer, seq, x, y);
                 continue;
             }
+            if let Some((_, dx, dy)) = datagram::parse_motion(&d) {
+                self.on_motion(&peer, dx, dy);
+                continue;
+            }
             let Some((stream, seq, samples)) = datagram::parse_audio(&d) else { continue };
             let mic = stream & datagram::MIC_STREAM != 0;
             let mixer = {

@@ -718,6 +718,7 @@ type CaptureCall = (bool, Option<(i32, i32)>);
 #[derive(Default)]
 struct FakeCapture {
     calls: std::sync::Mutex<Vec<CaptureCall>>,
+    keys_away: std::sync::Mutex<Vec<bool>>,
 }
 
 impl ic_core::input::InputCapture for FakeCapture {
@@ -727,6 +728,9 @@ impl ic_core::input::InputCapture for FakeCapture {
     fn screen(&self) -> (i32, i32, u32, u32) {
         (0, 0, 1920, 1080)
     }
+    fn set_keys_away(&self, away: bool) {
+        self.keys_away.lock().unwrap().push(away);
+    }
 }
 
 /// A controlled device, pretend: remembers the input it got.
@@ -734,6 +738,9 @@ impl ic_core::input::InputCapture for FakeCapture {
 struct FakeInjector {
     got: std::sync::Mutex<Vec<ic_proto::InputEvent>>,
     not_ready: std::sync::Mutex<Option<String>>,
+    /// A game holds the pointer.
+    held: std::sync::atomic::AtomicBool,
+    cursor: std::sync::Mutex<(u32, u32)>,
 }
 
 impl ic_core::input::InputInjector for FakeInjector {
@@ -745,6 +752,12 @@ impl ic_core::input::InputInjector for FakeInjector {
     }
     fn inject(&self, ev: &ic_proto::InputEvent) {
         self.got.lock().unwrap().push(ev.clone());
+    }
+    fn pointer_held(&self) -> bool {
+        self.held.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn cursor_at(&self) -> Option<(u32, u32)> {
+        Some(*self.cursor.lock().unwrap())
     }
 }
 
@@ -969,6 +982,118 @@ async fn two_pcs_never_control_each_other_at_once() {
     })
     .await;
     assert_eq!(desk_hooks.calls.lock().unwrap().last(), Some(&(false, Some((960, 540)))), "not captured");
+}
+
+/// Keyboards follow the pointer: whichever PC it was last used on, every
+/// PC's keyboard types there, while each mouse stays home.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keyboards_type_where_the_pointer_is() {
+    use ic_core::input::LocalInput;
+    use ic_proto::{InputEvent, ScreenInfo};
+    use std::sync::Arc;
+
+    let desk = node("Desk").await;
+    let laptop = node("Laptop").await;
+    pair(&desk, &laptop).await;
+    let desk_hooks = Arc::new(FakeCapture::default());
+    let laptop_hooks = Arc::new(FakeCapture::default());
+    let on_desk = Arc::new(FakeInjector::default());
+    let on_laptop = Arc::new(FakeInjector::default());
+    desk.set_input_capture(desk_hooks.clone());
+    desk.set_input_injector(on_desk.clone());
+    laptop.set_input_capture(laptop_hooks.clone());
+    laptop.set_input_injector(on_laptop.clone());
+    desk.set_local_screen(ScreenInfo { width: 1920, height: 1080, scale_pct: 100 });
+    laptop.set_local_screen(ScreenInfo { width: 1280, height: 800, scale_pct: 100 });
+    desk.set_layout(&["Desk".into(), "Laptop".into()]).unwrap();
+    laptop.set_layout(&["Desk".into(), "Laptop".into()]).unwrap();
+    let key = |key: u16, down: bool| InputEvent::Key { key, down, text: None };
+
+    // The desk's mouse is used: the laptop's keyboard types on the desk.
+    desk.local_input(LocalInput::Active);
+    eventually("the laptop types on the desk", || laptop.control_info().typing_to == Some(desk.id())).await;
+    assert_eq!(laptop_hooks.keys_away.lock().unwrap().last(), Some(&true));
+    assert_eq!(laptop.control_info().controlling, None, "its mouse stays home");
+    laptop.local_input(LocalInput::Key { key: 0x04, down: true, text: None });
+    eventually("A goes in on the desk", || on_desk.has(&key(0x04, true))).await;
+
+    // The laptop's touchpad is used (A still down): typing comes home, A is
+    // let go on the desk, and the desk's keyboard follows to the laptop.
+    laptop.local_input(LocalInput::Active);
+    eventually("the desk types on the laptop", || desk.control_info().typing_to == Some(laptop.id())).await;
+    assert_eq!(laptop.control_info().typing_to, None);
+    assert_eq!(laptop_hooks.keys_away.lock().unwrap().last(), Some(&false));
+    eventually("A is let go on the desk", || on_desk.has(&key(0x04, false))).await;
+    desk.local_input(LocalInput::Key { key: 0x05, down: true, text: None });
+    eventually("B goes in on the laptop", || on_laptop.has(&key(0x05, true))).await;
+    desk.local_input(LocalInput::Key { key: 0x05, down: false, text: None });
+
+    // The desk's mouse goes over to the laptop: its keyboard is part of
+    // that now. Back home, the pointer is on the desk again.
+    eventually("the desk's mouse goes to the laptop", || {
+        desk.local_input(LocalInput::Edge { right: true, frac: 500 });
+        desk.control_info().controlling == Some(laptop.id())
+    })
+    .await;
+    assert_eq!(desk.control_info().typing_to, None);
+    desk.local_input(LocalInput::Move { dx: -5000, dy: 0 });
+    eventually("the desk's mouse is home", || desk.control_info().controlling.is_none()).await;
+    eventually("the laptop types on the desk again", || laptop.control_info().typing_to == Some(desk.id()))
+        .await;
+
+    // The desk goes offline: the laptop types on itself.
+    desk.shutdown().await;
+    eventually("the laptop types here", || laptop.control_info().typing_to.is_none()).await;
+}
+
+/// A game on the controlled PC holds the pointer and turns with the mouse:
+/// it gets motion, without end, and the edges don't lead anywhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn games_turn_without_end() {
+    use ic_core::input::LocalInput;
+    use ic_proto::{InputEvent, ScreenInfo};
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    let desk = node("Desk").await;
+    let laptop = node("Laptop").await;
+    pair(&desk, &laptop).await;
+    let desk_hooks = Arc::new(FakeCapture::default());
+    let on_laptop = Arc::new(FakeInjector::default());
+    desk.set_input_capture(desk_hooks.clone());
+    laptop.set_input_injector(on_laptop.clone());
+    desk.set_local_screen(ScreenInfo { width: 1920, height: 1080, scale_pct: 100 });
+    laptop.set_local_screen(ScreenInfo { width: 1280, height: 800, scale_pct: 100 });
+    desk.set_layout(&["Desk".into(), "Laptop".into()]).unwrap();
+    eventually("the desk's mouse goes to the laptop", || {
+        desk.local_input(LocalInput::Edge { right: true, frac: 500 });
+        desk.control_info().controlling == Some(laptop.id())
+    })
+    .await;
+
+    // A game takes hold of the pointer: the laptop notices as moves come.
+    on_laptop.held.store(true, Ordering::Relaxed);
+    eventually("the game gets motion", || {
+        desk.local_input(LocalInput::Move { dx: 7, dy: 0 });
+        on_laptop.has(&InputEvent::MoveBy { dx: 7, dy: 0 })
+    })
+    .await;
+    // Far past the edge toward the desk, and down: the game keeps turning.
+    desk.local_input(LocalInput::Move { dx: -5000, dy: 3000 });
+    eventually("it turns", || on_laptop.has(&InputEvent::MoveBy { dx: -5000, dy: 3000 })).await;
+    assert_eq!(desk.control_info().controlling, Some(laptop.id()), "still on the laptop");
+
+    // The game lets go (its menu): positions again, from where it left the cursor.
+    *on_laptop.cursor.lock().unwrap() = (640, 400);
+    on_laptop.held.store(false, Ordering::Relaxed);
+    eventually("positions again", || {
+        desk.local_input(LocalInput::Move { dx: 1, dy: 0 });
+        on_laptop.has(&InputEvent::Move { x: 641, y: 400 })
+    })
+    .await;
+    // And the edge leads home again.
+    desk.local_input(LocalInput::Move { dx: -5000, dy: 0 });
+    eventually("the desk's mouse is home", || desk.control_info().controlling.is_none()).await;
 }
 
 /// A phone whose speaker won't open: opening it is slow, then fails.

@@ -127,7 +127,7 @@ Mouse/keyboard stay in the core (always needed, cheap, latency-critical). Sound,
 | Component | Kind | Lifetime | Does |
 |---|---|---|---|
 | `CoreService` | Foreground service, type `connectedDevice` | Always (boot + app start) | Hosts the Rust core through JNI: discovery, connections, router, clipboard, files |
-| `ControlAccessibilityService` | AccessibilityService | While enabled by the user | Overlay cursor, gestures, typing, copy detection |
+| `ControlAccessibilityService` | AccessibilityService | While enabled by the user; with `WRITE_SECURE_SETTINGS` (granted once over USB) only while a PC's cursor is on the phone, plus 20 s. Turns itself off when a payment app opens (Google Pay and others refuse to work while it runs) | Overlay cursor, gestures, typing, copy detection |
 | `MediaService` | Foreground service, types `camera`, `microphone`, `mediaProjection` | Only while camera/mic/screen is streaming | CameraX, AudioRecord, MediaProjection → MediaCodec → core |
 | `MainActivity` | FlutterActivity | Only while open (engine not cached) | UI |
 | `ViewerActivity` | Kotlin Activity + SurfaceView | Only while viewing a stream | Hardware-decoded video with lowest latency |
@@ -317,7 +317,9 @@ stateDiagram-v2
 |---|---|---|---|
 | Capture while remote | Low-level hooks swallow events; real cursor parked; deltas from Raw Input | `XGrabPointer`/`XGrabKeyboard` + XInput2 raw events | InputCapture portal barriers + libei (GNOME 46+, KDE 6.1+); evdev grab fallback |
 
-**On the target PC:** `SendInput` (Windows; absolute position on entry, relative after), libei or `uinput` (Linux). The core runs without admin rights, so admin windows can't be controlled on Windows. P1 adds an optional elevated helper (Task Scheduler "run with highest privileges").
+**On the target PC:** `SendInput` (Windows; absolute position on entry, relative after), libei or `uinput` (Linux). When an app on the target holds the pointer (hidden and confined to its window, or under a full-screen app: a game turning its view), the target says so (`InputHeld`) and the controlling PC sends relative motion datagrams instead of positions; the side edges lead nowhere until the app lets go, so the view turns without end.
+
+**Keyboards follow the pointer:** the device the pointer was last used on (its own mouse moved it, or another device's cursor arrived) tells the PCs (`InputFocus`), and each PC's keyboard then types there while its mouse stays home; a real use of a PC's own mouse (a click, the wheel, a few pixels of movement) brings the pointer, and the typing, back to it. The core runs without admin rights, so admin windows can't be controlled on Windows. P1 adds an optional elevated helper (Task Scheduler "run with highest privileges").
 
 **Lock detection** (sent as `DeviceState.locked`):
 

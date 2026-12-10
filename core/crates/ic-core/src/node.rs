@@ -787,7 +787,9 @@ impl Node {
             | Msg::InputWheel { .. }
             | Msg::InputKey { .. }
             | Msg::InputRefused { .. }
-            | Msg::InputTakenBack) => self.on_input_msg(id, m),
+            | Msg::InputTakenBack
+            | Msg::InputFocus
+            | Msg::InputHeld { .. }) => self.on_input_msg(id, m),
             Msg::Unpair => self.forget(id),
             Msg::Clip(clip) => self.on_remote_clip(id, clip),
             Msg::FileOffer(offer) => self.on_file_offer(id, offer),

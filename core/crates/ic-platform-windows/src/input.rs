@@ -17,6 +17,15 @@
 //! back to it. And where another device left the cursor at a side edge, this
 //! PC's own mouse must move away from the edge before pushing on it counts:
 //! a nudge of the touchpad there isn't a push on to the next device.
+//!
+//! While the pointer was last used on another device, the keyboard types
+//! there ([`InputCapture::set_keys_away`]): keys are swallowed and go to the
+//! core, the mouse stays free, and its first real use (a click, the wheel or
+//! a few pixels of movement, not a twitch) brings the typing back.
+//!
+//! A game holding the pointer (hidden, kept in its window) gets mouse motion
+//! ([`InputEvent::MoveBy`], relative `SendInput`) rather than positions, so
+//! its view turns without end.
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -28,7 +37,10 @@ use anyhow::{bail, Result};
 use ic_core::input::{Hotkey, InputCapture, InputInjector, LocalInput};
 use ic_proto::{InputEvent, MouseButton, ScreenInfo};
 use tokio::sync::mpsc::UnboundedSender;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
@@ -42,19 +54,25 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW,
-    GetSystemMetrics, GetWindowThreadProcessId, PostThreadMessageW, RegisterClassW, SetCursor, SetCursorPos,
-    SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx,
-    HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP, LLMHF_INJECTED, LWA_ALPHA, MSG,
-    MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClipCursor, GetCursorInfo,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetShellWindow, GetSystemMetrics, GetWindowRect,
+    GetWindowThreadProcessId, PostThreadMessageW, RegisterClassW, SetCursor, SetCursorPos,
+    SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, CURSORINFO,
+    CURSOR_SHOWING, HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP, LLMHF_INJECTED,
+    LWA_ALPHA, MSG, MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 /// Edge pushes reported at most this often.
 const EDGE_EVERY: Duration = Duration::from_millis(120);
+
+/// This PC's own mouse counts as used when it moves this many pixels
+/// within [`NUDGE_WITHIN`] (a twitch of the desk doesn't).
+const NUDGE_PX: i32 = 4;
+const NUDGE_WITHIN: Duration = Duration::from_millis(300);
 
 /// This PC's whole desktop (all monitors): left, top, width, height.
 pub fn virtual_screen() -> (i32, i32, u32, u32) {
@@ -87,6 +105,8 @@ struct Shared {
     tx: UnboundedSender<LocalInput>,
     /// The 1-pixel window that hides the parked cursor.
     blank: AtomicIsize,
+    /// The keyboard types on another device (the mouse stays here).
+    keys_away: AtomicBool,
     /// Treat injected input as real (automated tests only).
     test: bool,
 }
@@ -103,6 +123,10 @@ static EDGE_HOLD: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static LAST_EDGE: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// Where the cursor was at the last mouse event (any, injected too).
+    static LAST_PT: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    /// Movement of this PC's own mouse adding up, and since when.
+    static NUDGE: Cell<(i32, Option<Instant>)> = const { Cell::new((0, None)) };
     static MODS: Cell<Mods> = const { Cell::new(Mods::NONE) };
     /// A hotkey's key is down: swallow its key up too.
     static HOTKEY_KEY: Cell<Option<u32>> = const { Cell::new(None) };
@@ -135,6 +159,7 @@ pub fn start_capture(tx: UnboundedSender<LocalInput>) -> Result<HookCapture> {
         park: Mutex::new((0, 0)),
         tx,
         blank: AtomicIsize::new(0),
+        keys_away: AtomicBool::new(false),
         test,
     };
     if SHARED.set(shared).is_err() {
@@ -223,6 +248,12 @@ impl InputCapture for HookCapture {
     fn screen(&self) -> (i32, i32, u32, u32) {
         virtual_screen()
     }
+
+    fn set_keys_away(&self, away: bool) {
+        if let Some(s) = SHARED.get() {
+            s.keys_away.store(away, Ordering::Relaxed);
+        }
+    }
 }
 
 /// A tiny, almost transparent window with no cursor: parked on it, the
@@ -280,9 +311,15 @@ unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
 fn on_mouse(s: &Shared, msg: u32, m: &MSLLHOOKSTRUCT) -> bool {
     let injected = m.flags & LLMHF_INJECTED != 0 && !s.test;
     if !s.captured.load(Ordering::Relaxed) {
-        if !injected && CONTROLLED.swap(false, Ordering::Relaxed) {
-            let _ = s.tx.send(LocalInput::Active); // before any edge push it makes
+        let watched = CONTROLLED.load(Ordering::Relaxed) || s.keys_away.load(Ordering::Relaxed);
+        if !injected && watched && real_use(msg, m.pt) {
+            let controlled = CONTROLLED.swap(false, Ordering::Relaxed);
+            let away = s.keys_away.swap(false, Ordering::Relaxed); // typing here from now on
+            if controlled || away {
+                let _ = s.tx.send(LocalInput::Active); // before any edge push it makes
+            }
         }
+        LAST_PT.set(Some((m.pt.x, m.pt.y)));
         if msg == WM_MOUSEMOVE && !injected {
             check_edge(s, m.pt);
         }
@@ -321,6 +358,28 @@ fn on_mouse(s: &Shared, msg: u32, m: &MSLLHOOKSTRUCT) -> bool {
     };
     let _ = s.tx.send(ev);
     true
+}
+
+/// A real use of this PC's own mouse, not a twitch: a button or the wheel,
+/// or moves adding up to a few pixels within a moment.
+fn real_use(msg: u32, pt: POINT) -> bool {
+    if msg != WM_MOUSEMOVE {
+        return true;
+    }
+    let Some((x, y)) = LAST_PT.get() else { return false };
+    let step = (pt.x - x).abs() + (pt.y - y).abs();
+    let now = Instant::now();
+    let (sum, since) = match NUDGE.get() {
+        (sum, Some(t)) if now - t < NUDGE_WITHIN => (sum + step, t),
+        _ => (step, now),
+    };
+    if sum >= NUDGE_PX {
+        NUDGE.set((0, None));
+        true
+    } else {
+        NUDGE.set((sum, Some(since)));
+        false
+    }
 }
 
 fn check_edge(s: &Shared, pt: POINT) {
@@ -372,7 +431,8 @@ fn on_key(s: &Shared, k: &KBDLLHOOKSTRUCT) -> bool {
         return false;
     }
     let up = k.flags & LLKHF_UP != 0;
-    let captured = s.captured.load(Ordering::Relaxed);
+    // The mouse on another device, or the pointer last used there: keys go there.
+    let captured = s.captured.load(Ordering::Relaxed) || s.keys_away.load(Ordering::Relaxed);
     let mut mods = MODS.get();
     match k.vkCode {
         VK_SHIFT_L | VK_SHIFT_R | 0x10 => mods.shift = !up,
@@ -475,6 +535,12 @@ impl InputInjector for SendInputInjector {
                 EDGE_HOLD.store(true, Ordering::Relaxed);
                 move_to(*x, *y);
             }
+            InputEvent::MoveBy { dx, dy } => {
+                CONTROLLED.store(true, Ordering::Relaxed);
+                EDGE_HOLD.store(true, Ordering::Relaxed);
+                // Relative: games reading raw mouse input get exactly this.
+                send_mouse(*dx, *dy, 0, MOUSEEVENTF_MOVE);
+            }
             InputEvent::Button { button, down } => {
                 let mut held = self.held.lock().unwrap();
                 if *down {
@@ -513,6 +579,64 @@ impl InputInjector for SendInputInjector {
             }
         }
     }
+
+    fn pointer_held(&self) -> bool {
+        app_holds_pointer()
+    }
+
+    fn cursor_at(&self) -> Option<(u32, u32)> {
+        let (l, t, w, h) = virtual_screen();
+        let mut p = POINT { x: 0, y: 0 };
+        // SAFETY: a valid out pointer.
+        if unsafe { GetCursorPos(&mut p) } == 0 {
+            return None;
+        }
+        Some(((p.x - l).clamp(0, w as i32 - 1) as u32, (p.y - t).clamp(0, h as i32 - 1) as u32))
+    }
+}
+
+/// Whether an app holds the pointer, the way games turn their view with the
+/// mouse: the cursor is set to none (GLFW games such as Minecraft), or hidden
+/// and kept inside a window or under a full-screen app. (A PC without a
+/// mouse hides it too, but nothing keeps it in place there.)
+fn app_holds_pointer() -> bool {
+    // SAFETY: plain queries with valid, sized out structs.
+    unsafe {
+        let mut ci: CURSORINFO = std::mem::zeroed();
+        ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
+        if GetCursorInfo(&mut ci) == 0 {
+            return false;
+        }
+        let showing = ci.flags & CURSOR_SHOWING != 0;
+        if showing {
+            return ci.hCursor.is_null();
+        }
+        let mut clip: RECT = std::mem::zeroed();
+        GetClipCursor(&mut clip);
+        let (l, t, w, h) = virtual_screen();
+        let clipped =
+            clip.left > l || clip.top > t || clip.right < l + w as i32 || clip.bottom < t + h as i32;
+        clipped || foreground_fills_its_screen()
+    }
+}
+
+/// The window in front covers its whole monitor (a full-screen game).
+unsafe fn foreground_fills_its_screen() -> bool {
+    let fg = GetForegroundWindow();
+    if fg.is_null() || fg == GetShellWindow() {
+        return false;
+    }
+    let mut r: RECT = std::mem::zeroed();
+    if GetWindowRect(fg, &mut r) == 0 {
+        return false;
+    }
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut mi) == 0 {
+        return false;
+    }
+    let m = mi.rcMonitor;
+    r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
 }
 
 fn send(input: INPUT) {

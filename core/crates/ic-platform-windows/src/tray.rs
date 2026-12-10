@@ -81,6 +81,8 @@ pub struct TrayState {
     pub controlling: Option<String>,
     /// Name of the device whose mouse and keyboard work this PC now.
     pub controlled_by: Option<String>,
+    /// Name of the device this PC's keyboard types on (the pointer is there).
+    pub typing_to: Option<String>,
     /// Id of the device this PC's screen is shared with now.
     pub sharing_with: Option<String>,
 }
@@ -721,6 +723,9 @@ impl Menu {
         }
         if let Some(name) = &s.controlled_by {
             insert(root, &format!("{name} is using this PC"), 0, null, GRAY);
+        }
+        if let Some(name) = &s.typing_to {
+            insert(root, &format!("Keyboard types on {name} (the pointer is there)"), 0, null, GRAY);
         }
     }
 }
