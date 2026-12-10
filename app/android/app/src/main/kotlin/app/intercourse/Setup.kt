@@ -40,11 +40,20 @@ object Setup {
         } else {
             ""
         }
-        out += item(
-            "control", "Mouse and Keyboard",
-            "So a PC's mouse and keyboard can work this phone: turn on Intercourse in Accessibility.$restricted",
-            Control.enabled(a), "Turn On",
-        )
+        out += if (Control.canSwitch(a)) {
+            item(
+                "control", "Mouse and Keyboard",
+                "Turns on by itself when a PC's mouse comes over, and off again after, so payment apps keep working.",
+                true, "Turn On",
+            )
+        } else {
+            item(
+                "control", "Mouse and Keyboard",
+                "So a PC's mouse and keyboard can work this phone: turn on Intercourse in Accessibility. " +
+                    "It turns itself off when a payment app opens.$restricted",
+                Control.enabled(a), "Turn On",
+            )
+        }
         if (Build.MANUFACTURER.lowercase() in autostartBrands) {
             out += item(
                 "autostart", "Auto Launch",

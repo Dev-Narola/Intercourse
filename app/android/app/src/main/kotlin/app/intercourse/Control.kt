@@ -47,17 +47,129 @@ object Control {
     /** The running service, while the user has it turned on. */
     @Volatile var service: ControlService? = null
 
+    /** The app (set when the core starts), for switching the service. */
+    @Volatile var app: Context? = null
+
     private var lastScreen: String? = null
 
-    /** Tells the core whether PCs can come in, or that the service is off. */
+    /*
+     * Payment apps (Google Pay and others) refuse to work while an
+     * accessibility service like this one is on: remote control is how phone
+     * scams work. So the service is on only while it's needed.
+     *
+     * Automatic: once Intercourse may switch it itself (WRITE_SECURE_SETTINGS,
+     * granted once over USB with `adb shell pm grant app.intercourse
+     * android.permission.WRITE_SECURE_SETTINGS`), it turns on when a PC's
+     * cursor comes over and off a little after it leaves.
+     *
+     * Either way, a payment app coming to the front turns it off at once, and
+     * PCs can't bring it back for a few minutes.
+     */
+    private val main = Handler(Looper.getMainLooper())
+    private const val OFF_AFTER_MS = 20_000L
+    private const val PAUSE_MS = 3 * 60_000L
+    private const val SECURE_SETTINGS = "android.permission.WRITE_SECURE_SETTINGS"
+
+    /** Payment apps that refuse to work while the service is on. */
+    val PAYMENT_APPS = setOf(
+        "com.google.android.apps.nbu.paisa.user", // Google Pay (India)
+        "com.google.android.apps.walletnfcrel", // Google Wallet
+        "com.phonepe.app",
+        "net.one97.paytm",
+        "in.org.npci.upiapp", // BHIM
+        "com.dreamplug.androidapp", // CRED
+        "com.mobikwik_new",
+        "com.sbi.lotusintouch", // YONO SBI
+        "com.csam.icici.bank.imobile",
+        "com.snapwork.hdfc",
+        "com.axis.mobile",
+        "com.msf.kbank.mobile", // Kotak
+    )
+
+    /** A PC's cursor is on this phone (between its Enter and Leave). */
+    @Volatile private var inside = false
+
+    /** Where a PC's cursor came in while the service was still starting. */
+    @Volatile private var pending: Pair<Int, Int>? = null
+
+    /** A payment app was opened: PCs can't switch the service on until then. */
+    @Volatile private var pausedUntil = 0L
+
+    private val autoOff = Runnable {
+        val ctx = app
+        if (!inside && ctx != null && canSwitch(ctx)) {
+            Log.i(CoreHub.TAG, "control: no PC cursor here for a while, turning off")
+            service?.disableSelf()
+        }
+    }
+
+    /** Whether Intercourse may switch its service on and off itself. */
+    fun canSwitch(ctx: Context): Boolean =
+        ctx.checkSelfPermission(SECURE_SETTINGS) == android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    private fun paused() = SystemClock.elapsedRealtime() < pausedUntil
+
+    /** Tells the core whether PCs can come in, or why not ("" = the service is off). */
     fun reportReady() {
+        val ctx = app
+        val why = when {
+            paused() -> "A payment app is open on the phone, so its mouse control is off for a few minutes."
+            service != null -> null
+            ctx != null && canSwitch(ctx) -> null // switched on when a cursor comes
+            else -> ""
+        }
         CoreHub.io.execute {
             if (!CoreHub.running) return@execute
             try {
-                Native.setControlReady(if (service != null) null else "")
+                Native.setControlReady(why)
             } catch (e: Throwable) {
                 Log.w(CoreHub.TAG, "control: $e")
             }
+        }
+    }
+
+    /** The service connected: catch up with a cursor that came while it started. */
+    fun connected(s: ControlService) {
+        service = s
+        reportReady()
+        val at = pending
+        pending = null
+        if (at != null && inside) {
+            s.enter(at.first, at.second)
+        } else if (!inside) {
+            main.removeCallbacks(autoOff)
+            main.postDelayed(autoOff, OFF_AFTER_MS)
+        }
+    }
+
+    /** A payment app came to the front: the service turns off, and stays off a while. */
+    fun paymentAppOpened(s: ControlService, pkg: String) {
+        Log.i(CoreHub.TAG, "control: $pkg opened, turning off")
+        pausedUntil = SystemClock.elapsedRealtime() + PAUSE_MS
+        main.postDelayed({ reportReady() }, PAUSE_MS + 500)
+        val auto = canSwitch(s)
+        s.disableSelf()
+        if (!auto) Notes.controlPaused(s)
+    }
+
+    /** Turns the service on (automatic mode only). */
+    private fun switchOn() {
+        val ctx = app ?: return
+        if (paused() || !canSwitch(ctx)) return
+        main.removeCallbacks(autoOff)
+        try {
+            val cr = ctx.contentResolver
+            val me = ComponentName(ctx, ControlService::class.java)
+            val others = (Settings.Secure.getString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: "")
+                .split(':')
+                .filter { it.isNotBlank() && ComponentName.unflattenFromString(it) != me }
+            Settings.Secure.putString(
+                cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, (others + me.flattenToString()).joinToString(":"),
+            )
+            Settings.Secure.putInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 1)
+            Log.i(CoreHub.TAG, "control: a PC's cursor came, turning on")
+        } catch (e: SecurityException) {
+            Log.w(CoreHub.TAG, "control: can't switch on: $e")
         }
     }
 
@@ -84,14 +196,30 @@ object Control {
 
     /** One `{"input": ...}` event from the core (on the event thread). */
     fun onInput(v: Any) {
-        val s = service ?: return
         if (v is String) {
-            if (v == "Leave") s.leave()
+            if (v == "Leave") {
+                inside = false
+                pending = null
+                service?.leave()
+                main.removeCallbacks(autoOff)
+                main.postDelayed(autoOff, OFF_AFTER_MS)
+            }
             return
         }
         val o = v as? JSONObject ?: return
         val kind = o.keys().asSequence().firstOrNull() ?: return
         val e = o.optJSONObject(kind) ?: return
+        if (kind == "Enter") {
+            inside = true
+            main.removeCallbacks(autoOff)
+        }
+        val s = service
+        if (s == null) {
+            // Still starting (or off): remember where the cursor is.
+            if (kind == "Enter" || kind == "Move") pending = e.getInt("x") to e.getInt("y")
+            if (kind == "Enter") main.post { switchOn() }
+            return
+        }
         when (kind) {
             "Enter" -> s.enter(e.getInt("x"), e.getInt("y"))
             "Move" -> s.moveTo(e.getInt("x"), e.getInt("y"))
@@ -143,8 +271,8 @@ class ControlService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        Control.service = this
-        Control.reportReady()
+        if (Control.app == null) Control.app = applicationContext
+        Control.connected(this)
         Control.reportScreen(this)
     }
 
@@ -167,7 +295,12 @@ class ControlService : AccessibilityService() {
         removeCursor()
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    /** Only window changes come here: a payment app in front turns the service off. */
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        val pkg = event.packageName?.toString() ?: return
+        if (pkg in Control.PAYMENT_APPS) Control.paymentAppOpened(this, pkg)
+    }
 
     override fun onInterrupt() {}
 

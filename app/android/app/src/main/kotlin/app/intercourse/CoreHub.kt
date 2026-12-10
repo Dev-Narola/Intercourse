@@ -43,6 +43,7 @@ object CoreHub {
     fun ensureStarted(ctx: Context): String? {
         if (started) return null
         val app = ctx.applicationContext
+        Control.app = app
         val data = File(app.filesDir, "core").apply { mkdirs() }
         val err = Native.start(app, data.absolutePath, downloadsDir(app).absolutePath, deviceName(app))
         if (err == null) {

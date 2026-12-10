@@ -2,14 +2,15 @@
 <!--
   Lets a PC's mouse and keyboard work this phone: gestures for clicks, drags
   and the wheel; the focused text field for typing (Android 13+ types like a
-  keyboard). Asks for almost no events, so it costs nothing while idle.
+  keyboard). Its only events are windows changing, to turn itself off when a
+  payment app opens (they refuse to work while it's on).
 -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:description="@string/control_description"
     android:summary="@string/control_summary"
-    android:accessibilityEventTypes="typeAnnouncement"
+    android:accessibilityEventTypes="typeWindowStateChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:accessibilityFlags="flagDefault|flagInputMethodEditor"
     android:canPerformGestures="true"
     android:canRetrieveWindowContent="true"
-    android:notificationTimeout="1000" />
+    android:notificationTimeout="0" />

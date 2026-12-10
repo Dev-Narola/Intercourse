@@ -22,6 +22,7 @@ object Notes {
     private const val CH_PROGRESS = "transfers"
     const val ID_STATUS = 1
     const val ID_CAMERA = 2
+    private const val ID_CONTROL_PAUSED = 3
     const val ID_SCREEN = 3
     private const val ACCENT = 0xFF007AFF.toInt()
 
@@ -236,6 +237,26 @@ object Notes {
             .setCategory(Notification.CATEGORY_PROGRESS)
             .build()
         nm(ctx).notify(doneId(transferId), n)
+    }
+
+    /** The mouse control service turned itself off because a payment app opened. */
+    fun controlPaused(ctx: Context) {
+        val open = PendingIntent.getActivity(
+            ctx, ID_CONTROL_PAUSED,
+            Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val text = "Payment apps don't work while a PC can control this phone, so Intercourse turned that off. " +
+            "Tap to turn it on again when you need a PC's mouse here. " +
+            "If the payment app still warns you, close it from Recents and open it again."
+        val n = base(ctx, CH_FILES)
+            .setContentTitle("Mouse control turned off for payments")
+            .setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .build()
+        nm(ctx).notify(ID_CONTROL_PAUSED, n)
     }
 
     fun simple(ctx: Context, id: Int, title: String, text: String?) {
