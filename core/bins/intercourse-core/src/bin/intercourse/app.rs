@@ -295,6 +295,7 @@ impl App {
             name: d.info.name.clone(),
             kind: d.info.platform.display().into(),
             online: d.online,
+            cable: d.cable,
         };
         let sound = self.node.sound_info();
         let name_of = |id: &String| {

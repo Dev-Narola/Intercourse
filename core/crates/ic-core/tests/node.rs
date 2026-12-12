@@ -984,6 +984,54 @@ async fn two_pcs_never_control_each_other_at_once() {
     assert_eq!(desk_hooks.calls.lock().unwrap().last(), Some(&(false, Some((960, 540)))), "not captured");
 }
 
+/// A connection replaced by a new one (as when the devices move on to a
+/// cable) hands over without the device going offline, and input carries on
+/// over the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_moves_without_dropping() {
+    use ic_core::input::LocalInput;
+    use ic_proto::{InputEvent, ScreenInfo};
+    use std::sync::Arc;
+
+    let a = node("A").await;
+    let b = node("B").await;
+    pair(&a, &b).await;
+    // The device with the lower id moves connections.
+    let (mover, other) = if a.id() < b.id() { (&a, &b) } else { (&b, &a) };
+    let hooks = Arc::new(FakeCapture::default());
+    let injector = Arc::new(FakeInjector::default());
+    mover.set_input_capture(hooks.clone());
+    mover.set_local_screen(ScreenInfo { width: 1920, height: 1080, scale_pct: 100 });
+    other.set_input_injector(injector.clone());
+    other.set_local_screen(ScreenInfo { width: 1280, height: 800, scale_pct: 100 });
+    mover.set_layout(&[mover.id(), other.id()]).unwrap();
+
+    let before = mover.connection_for_test(&other.id()).unwrap();
+    let mut events = mover.subscribe();
+    mover.reconnect_for_test(&other.id());
+    eventually("a new connection", || mover.connection_for_test(&other.id()).is_some_and(|c| c != before))
+        .await;
+    eventually("the other side uses it too", || {
+        other.connection_for_test(&mover.id()).is_some() && other.devices().iter().any(|d| d.online)
+    })
+    .await;
+    // Past the old connection's linger: still online, never offline.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(mover.devices().iter().any(|d| d.info.id == other.id() && d.online));
+    while let Ok(e) = events.try_recv() {
+        assert!(!matches!(e, NodeEvent::DeviceOffline { .. }), "went offline: {e:?}");
+    }
+    // And the mouse goes over on the new connection.
+    eventually("the mouse goes over", || {
+        mover.local_input(LocalInput::Edge { right: true, frac: 500 });
+        mover.control_info().controlling == Some(other.id())
+    })
+    .await;
+    eventually("it arrives", || injector.has(&InputEvent::Enter { x: 0, y: 399 })).await;
+    mover.local_input(LocalInput::Move { dx: 5, dy: 0 });
+    eventually("moves arrive", || injector.has(&InputEvent::Move { x: 5, y: 399 })).await;
+}
+
 /// Keyboards follow the pointer: whichever PC it was last used on, every
 /// PC's keyboard types there, while each mouse stays home.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

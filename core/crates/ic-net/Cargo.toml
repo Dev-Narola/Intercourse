@@ -20,3 +20,12 @@ if-addrs.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "time", "sync", "macros", "rt-multi-thread"] }
 rcgen.workspace = true
+
+# Which adapters are Ethernet (a cable) rather than Wi-Fi.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+] }

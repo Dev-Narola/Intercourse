@@ -62,6 +62,9 @@ pub trait AudioBackend: Send + Sync {
 const TARGET_MS: u32 = 60;
 /// More than this is dropped, so the delay can't grow.
 const MAX_MS: u32 = 200;
+/// The same over a cable, where nothing arrives late: half the delay.
+const CABLE_TARGET_MS: u32 = 30;
+const CABLE_MAX_MS: u32 = 100;
 /// The output closes after this long without sound, to save power.
 const IDLE_CLOSE: Duration = Duration::from_secs(30);
 /// Packet length.
@@ -275,9 +278,11 @@ impl Node {
                 if format.channels == 0 || format.rate < 8_000 || format.rate > 192_000 {
                     return;
                 }
+                let cable = self.on_cable(peer);
                 let mixer = self.inner.audio.lock().unwrap().mixer.clone();
-                mixer.lock().unwrap().add(peer, stream, format);
-                info!("playing sound from {}", self.peer_name(peer));
+                mixer.lock().unwrap().add(peer, stream, format, cable);
+                let how = if cable { " (by cable)" } else { "" };
+                info!("playing sound from {}{how}", self.peer_name(peer));
                 self.open_output_soon(false);
                 self.emit_sound();
             }
@@ -297,8 +302,9 @@ impl Node {
                 if format.channels == 0 || format.rate < 8_000 || format.rate > 192_000 {
                     return;
                 }
+                let cable = self.on_cable(peer);
                 let mixer = self.inner.audio.lock().unwrap().mic_mixer.clone();
-                mixer.lock().unwrap().add(peer, stream, format);
+                mixer.lock().unwrap().add(peer, stream, format, cable);
                 info!("playing the mic of {}", self.peer_name(peer));
                 self.open_output_soon(true);
             }
@@ -335,6 +341,19 @@ impl Node {
         };
         if changed {
             self.follow_headphones();
+        }
+    }
+
+    /// The connection to `peer` was replaced (moved on to a cable): sound
+    /// being sent there starts again on the new one.
+    pub(crate) fn audio_peer_moved(&self, peer: &str) {
+        let auto =
+            self.inner.audio.lock().unwrap().route.as_ref().filter(|r| r.target == peer).map(|r| r.auto);
+        if let Some(auto) = auto {
+            self.stop_route();
+            if let Err(e) = self.start_route(peer, auto) {
+                debug!("sound to {} didn't start again: {e:#}", self.peer_name(peer));
+            }
         }
     }
 
@@ -612,19 +631,26 @@ pub(crate) struct Mixer {
 pub(crate) struct Source {
     format: AudioFormat,
     buf: VecDeque<i16>,
+    /// Buffered before playing, and the most kept (see [`TARGET_MS`]).
+    target_ms: u32,
+    max_ms: u32,
     priming: bool,
     last_seq: Option<u32>,
     resampler: Resampler,
 }
 
 impl Mixer {
-    fn add(&mut self, peer: &str, stream: u8, format: AudioFormat) {
+    /// `cable`: it comes over a cable, so a smaller buffer is enough.
+    fn add(&mut self, peer: &str, stream: u8, format: AudioFormat, cable: bool) {
+        let (target_ms, max_ms) = if cable { (CABLE_TARGET_MS, CABLE_MAX_MS) } else { (TARGET_MS, MAX_MS) };
         self.sources.retain(|(p, _), _| p != peer);
         self.sources.insert(
             (peer.to_string(), stream),
             Source {
                 format,
                 buf: VecDeque::new(),
+                target_ms,
+                max_ms,
                 priming: true,
                 last_seq: None,
                 resampler: Resampler::default(),
@@ -655,9 +681,9 @@ impl Mixer {
             return true;
         };
         src.resampler.convert(samples, src.format, out, &mut src.buf);
-        let max = (out.rate * MAX_MS / 1000) as usize * out.channels as usize;
+        let max = (out.rate * src.max_ms / 1000) as usize * out.channels as usize;
         if src.buf.len() > max {
-            let keep = (out.rate * TARGET_MS / 1000) as usize * out.channels as usize;
+            let keep = (out.rate * src.target_ms / 1000) as usize * out.channels as usize;
             let drop = src.buf.len() - keep;
             src.buf.drain(..drop - drop % out.channels as usize);
         }
@@ -676,12 +702,12 @@ impl Mixer {
             }
         }
         out.fill(0);
-        let target = (format.rate * TARGET_MS / 1000) as usize * format.channels as usize;
         // Reused between calls: no allocation on the audio thread once warmed up.
         let mut mixed = std::mem::take(&mut self.scratch);
         mixed.clear();
         mixed.resize(out.len(), 0);
         for s in self.sources.values_mut() {
+            let target = (format.rate * s.target_ms / 1000) as usize * format.channels as usize;
             if s.priming {
                 if s.buf.len() < target {
                     continue;
@@ -811,8 +837,8 @@ mod tests {
         let mut m = Mixer::default();
         let mut out = vec![0i16; 480];
         m.fill(&mut out, STEREO_48K); // learns the output format
-        m.add("a", 1, STEREO_48K);
-        m.add("b", 1, STEREO_48K);
+        m.add("a", 1, STEREO_48K, false);
+        m.add("b", 1, STEREO_48K, false);
         let packet = vec![100i16; 480]; // 5 ms stereo
         for seq in 0..11 {
             assert!(m.push("a", 1, seq, packet.iter().copied()));
@@ -837,7 +863,7 @@ mod tests {
         let mut m = Mixer::default();
         let mut out = vec![0i16; 480];
         m.fill(&mut out, STEREO_48K);
-        m.add("a", 1, STEREO_48K);
+        m.add("a", 1, STEREO_48K, false);
         for seq in 0..100 {
             m.push("a", 1, seq, std::iter::repeat_n(1i16, 480));
         }

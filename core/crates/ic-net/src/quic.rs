@@ -32,10 +32,21 @@ fn provider() -> Arc<CryptoProvider> {
 }
 
 fn transport() -> Arc<quinn::TransportConfig> {
-    let mut t = quinn::TransportConfig::default();
     // Keep NAT/hotspot mappings alive; declare the peer gone after 30 s of silence.
-    t.keep_alive_interval(Some(Duration::from_secs(10)));
-    t.max_idle_timeout(Some(quinn::IdleTimeout::try_from(Duration::from_secs(30)).expect("30 s fits")));
+    tuned(Duration::from_secs(10), Duration::from_secs(30))
+}
+
+/// For a link over a cable: nothing gets lost there, so a few quiet seconds
+/// mean it was pulled out, and the devices move to Wi-Fi without waiting
+/// 30 s. (The shorter idle time of the two ends applies.)
+pub fn cable_transport() -> Arc<quinn::TransportConfig> {
+    tuned(Duration::from_millis(800), Duration::from_secs(4))
+}
+
+fn tuned(keep_alive: Duration, idle: Duration) -> Arc<quinn::TransportConfig> {
+    let mut t = quinn::TransportConfig::default();
+    t.keep_alive_interval(Some(keep_alive));
+    t.max_idle_timeout(Some(quinn::IdleTimeout::try_from(idle).expect("seconds fit")));
     t.max_concurrent_bidi_streams(quinn::VarInt::from_u32(16));
     t.max_concurrent_uni_streams(quinn::VarInt::from_u32(64));
     // Modest windows: plenty for LAN speeds, small memory ceiling.

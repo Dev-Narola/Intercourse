@@ -2,12 +2,15 @@ Intercourse for Windows
 =======================
 
 Clipboard, one mouse and keyboard, sound, phone camera, files and screen
-sharing across your own devices on the same Wi-Fi.
+sharing across your own devices on the same Wi-Fi, or PCs joined by an
+Ethernet cable.
 
 Install
   1. Unpack this zip anywhere.
-  2. Double-click Install.cmd. No administrator rights are needed.
-  3. When Windows asks, allow Intercourse on private networks.
+  2. Double-click Install.cmd.
+  3. Windows asks once for an administrator's OK: choose Yes. It lets
+     Intercourse work over an Ethernet cable between PCs. (No still installs
+     everything else.)
 
 Intercourse has no window: its icon sits in the notification area at the
 right of the taskbar (look under the ^ arrow). Click it to add a device.
@@ -15,6 +18,14 @@ Install it on your other PCs too, and the Android app on your phone.
 
 Update
   Unpack the new version and run Install.cmd again. Pairings are kept.
+
+Ethernet cable between two PCs
+  Plug one straight from PC to PC: no router needed, and the hotspot or Wi-Fi
+  isn't needed for them either. Within a minute of plugging in, Windows gives
+  each end an address and Intercourse moves the PCs on to the cable (the
+  tray menu says "Connected by Cable"). Mouse, keyboard, sound, files and
+  screens all go over it, with less delay. Pull it out and they carry on over
+  Wi-Fi within a few seconds.
 
 Uninstall
   Settings > Apps > Intercourse > Uninstall. Paired devices are remembered

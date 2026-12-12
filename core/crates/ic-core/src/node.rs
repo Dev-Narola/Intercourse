@@ -5,9 +5,12 @@
 //! - Keeps one session per paired device that is online. The device with the
 //!   lower id is the preferred dialer; if both dial at once the connection it
 //!   opened wins and the other is closed.
-//! - Finds devices with the discovery beacon and remembers the last address of
-//!   each paired device, so reconnecting after sleep or a network change is
-//!   automatic.
+//! - Finds devices with the discovery beacon and remembers the addresses each
+//!   paired device was heard at, so reconnecting after sleep or a network
+//!   change is automatic.
+//! - Prefers an Ethernet cable between two PCs: a connection moves on to it
+//!   when it's plugged in, and back to Wi-Fi within seconds when it's pulled
+//!   out (see `check_cable`).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -18,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use ic_clipboard::{ClipSync, ClipboardBackend};
-use ic_net::discovery::{self, Beacon, Discovery};
+use ic_net::discovery::{self, Beacon, Discovery, LocalNet};
 use ic_net::quic;
 use ic_net::util::fingerprint_from_hex;
 use ic_proto::framing::{read_frame, read_raw, write_frame};
@@ -40,6 +43,15 @@ const BEACON_EVERY: Duration = Duration::from_secs(5);
 const DISCOVER_FOR: Duration = Duration::from_secs(60);
 const DISCOVERED_TTL: Duration = Duration::from_secs(30);
 const REPLY_EVERY: Duration = Duration::from_secs(3);
+/// Addresses remembered for each device.
+const MAX_PATHS: usize = 4;
+/// An address over a cable heard this recently is worth moving to.
+const PATH_FRESH: Duration = Duration::from_secs(20);
+/// An address that failed is tried after the others for this long.
+const PATH_FAILED_FOR: Duration = Duration::from_secs(30);
+/// A connection replaced by one over a better path stays open this long,
+/// so what was already on its way still arrives.
+const REPLACED_LINGER: Duration = Duration::from_secs(2);
 const MAX_NAME_CHARS: usize = 64;
 
 /// QUIC application close codes.
@@ -102,10 +114,21 @@ pub(crate) struct PendingPair {
     pub(crate) decide: oneshot::Sender<bool>,
 }
 
+/// An address a device was heard at (Wi-Fi, a cable...).
+#[derive(Clone, Copy)]
+struct PathSeen {
+    addr: SocketAddr,
+    seen: Instant,
+    /// Connecting there failed then: try others first for a while.
+    failed: Option<Instant>,
+}
+
 /// Everything we know about another device, paired or merely discovered.
 pub(crate) struct Peer {
     pub(crate) info: DeviceInfo,
     pub(crate) addr: Option<SocketAddr>,
+    /// Every address it was heard at lately, newest first.
+    paths: Vec<PathSeen>,
     last_seen: Option<Instant>,
     last_reply: Option<Instant>,
     session: Option<Session>,
@@ -120,6 +143,7 @@ impl Peer {
         Self {
             info,
             addr: None,
+            paths: Vec::new(),
             last_seen: None,
             last_reply: None,
             session: None,
@@ -133,6 +157,56 @@ impl Peer {
     fn online(&self) -> bool {
         self.session.as_ref().is_some_and(|s| s.alive())
     }
+
+    /// Connected over a cable now.
+    fn on_cable(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.alive() && s.cable)
+    }
+
+    /// Remembers that it was heard at `addr` (a few addresses at most).
+    fn heard_at(&mut self, addr: SocketAddr, now: Instant) {
+        match self.paths.iter().position(|p| p.addr == addr) {
+            Some(i) => {
+                let mut p = self.paths.remove(i);
+                p.seen = now;
+                self.paths.insert(0, p);
+            }
+            None => self.paths.insert(0, PathSeen { addr, seen: now, failed: None }),
+        }
+        self.paths.truncate(MAX_PATHS);
+    }
+
+    /// Where to connect: over a cable if there is one, else the address
+    /// heard most recently; addresses on no network this device is on now
+    /// (a cable pulled out) and ones that just failed come last.
+    fn best_path(&self, nets: &[LocalNet], now: Instant) -> Option<SocketAddr> {
+        let failed = |p: &PathSeen| p.failed.is_some_and(|t| now.duration_since(t) < PATH_FAILED_FOR);
+        let gone = |p: &PathSeen| match p.addr.ip() {
+            IpAddr::V4(ip) if !ip.is_loopback() && !nets.is_empty() => !nets.iter().any(|n| n.contains(ip)),
+            _ => false,
+        };
+        let rank = |p: &PathSeen| (failed(p), gone(p), !discovery::over_cable(p.addr, nets));
+        // Stable: among equals, the newest (first) wins.
+        self.paths.iter().min_by_key(|p| rank(p)).map(|p| p.addr).or(self.addr)
+    }
+
+    /// A fresh address over a cable, while connected some other way.
+    fn cable_path(&self, nets: &[LocalNet], now: Instant) -> Option<SocketAddr> {
+        self.paths
+            .iter()
+            .find(|p| {
+                discovery::over_cable(p.addr, nets)
+                    && now.duration_since(p.seen) < PATH_FRESH
+                    && p.failed.is_none_or(|t| now.duration_since(t) >= PATH_FAILED_FOR)
+            })
+            .map(|p| p.addr)
+    }
+
+    fn path_failed(&mut self, addr: SocketAddr, now: Instant) {
+        if let Some(p) = self.paths.iter_mut().find(|p| p.addr == addr) {
+            p.failed = Some(now);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -141,6 +215,8 @@ struct Session {
     conn: quinn::Connection,
     tx: mpsc::Sender<Msg>,
     dialer_is_me: bool,
+    /// Over a cable (Ethernet), not Wi-Fi.
+    cable: bool,
 }
 
 impl Session {
@@ -279,6 +355,7 @@ impl Node {
                 addr: p.and_then(|p| p.addr).map(|a| a.to_string()).or_else(|| d.last_addr.clone()),
                 perms: Some(d.perms.clone()),
                 state: p.and_then(|p| p.state.clone()),
+                cable: p.is_some_and(|p| p.on_cable()),
             });
         }
         let mut nearby: Vec<DeviceView> = peers
@@ -291,6 +368,7 @@ impl Node {
                 addr: p.addr.map(|a| a.to_string()),
                 perms: None,
                 state: None,
+                cable: false,
             })
             .collect();
         nearby.sort_by(|a, b| a.info.name.cmp(&b.info.name));
@@ -378,6 +456,11 @@ impl Node {
             .downloads
             .clone()
             .unwrap_or_else(crate::config::default_downloads_dir)
+    }
+
+    /// Connected to `id` over a cable now.
+    pub(crate) fn on_cable(&self, id: &str) -> bool {
+        self.inner.peers.lock().unwrap().get(id).is_some_and(|p| p.on_cable())
     }
 
     pub(crate) fn session_conn(&self, id: &str) -> Option<quinn::Connection> {
@@ -628,7 +711,10 @@ impl Node {
             fingerprint_from_hex(&trust.get(id).context("not paired")?.fingerprint)?
         };
         let me = &self.inner.identity;
-        let cfg = quic::client_config(&me.cert_der, &me.key_pkcs8, Some(fp), ALPN_MAIN)?;
+        let mut cfg = quic::client_config(&me.cert_der, &me.key_pkcs8, Some(fp), ALPN_MAIN)?;
+        if discovery::over_cable(addr, &discovery::local_networks()) {
+            cfg.transport_config(quic::cable_transport());
+        }
         let conn = timeout(HANDSHAKE_TIMEOUT, self.inner.endpoint.connect_with(cfg, addr, TLS_SERVER_NAME)?)
             .await
             .map_err(|_| anyhow!("no answer from {addr}"))??;
@@ -673,24 +759,38 @@ impl Node {
         let sid = conn.stable_id();
         let addr = conn.remote_address();
         let (tx, rx) = mpsc::channel::<Msg>(64);
+        let cable = discovery::over_cable(addr, &discovery::local_networks());
 
-        let was_online = {
+        let (was_online, was_cable) = {
             let mut peers = self.inner.peers.lock().unwrap();
             let p = peers.entry(id.clone()).or_insert_with(|| Peer::new(info.clone()));
             let was_online = p.online();
+            let was_cable = p.on_cable();
             if let Some(old) = p.session.as_ref().filter(|s| s.alive()) {
                 let old_preferred = old.dialer_is_me == lower_dials;
                 if old_preferred && !preferred {
                     conn.close(close::DUPLICATE, b"duplicate");
                     return;
                 }
-                old.conn.close(close::DUPLICATE, b"replaced");
             }
             p.info = info.clone();
             p.addr = Some(addr);
+            p.heard_at(addr, Instant::now());
             p.fails = 0;
-            p.session = Some(Session { sid, conn: conn.clone(), tx, dialer_is_me });
-            was_online
+            let new = Session { sid, conn: conn.clone(), tx, dialer_is_me, cable };
+            if let Some(old) = p.session.replace(new).filter(|s| s.alive()) {
+                // Replaced (by a connection over the cable, say). The old one
+                // stays whole for a moment, its control stream too: ended
+                // now, the other device could see that before it switches
+                // and think this one went offline. What was already on its
+                // way over it still arrives.
+                tokio::spawn(async move {
+                    tokio::time::sleep(REPLACED_LINGER).await;
+                    old.conn.close(close::DUPLICATE, b"replaced");
+                    drop(old); // the whole session, its control stream too, until now
+                });
+            }
+            (was_online, was_cable)
         };
         {
             let mut trust = self.inner.trust.lock().unwrap();
@@ -717,9 +817,17 @@ impl Node {
         }
         self.video_peer_back(&id);
         self.input_peer_back(&id);
+        let how = if cable { "by cable" } else { "over the network" };
         if !was_online {
-            info!("{} is online ({addr})", info.name);
+            info!("{} is online {how} ({addr})", info.name);
             self.emit(NodeEvent::DeviceOnline { id, name: info.name });
+        } else {
+            // Same device, new connection: sound being sent there moves too.
+            self.audio_peer_moved(&id);
+            if cable != was_cable {
+                info!("{} is now connected {how} ({addr})", info.name);
+                self.emit(NodeEvent::DeviceOnline { id, name: info.name });
+            }
         }
     }
 
@@ -820,9 +928,13 @@ impl Node {
             let mut peers = self.inner.peers.lock().unwrap();
             match peers.get_mut(id) {
                 Some(p) if p.session.as_ref().is_some_and(|s| s.sid == sid) => {
-                    p.session = None;
+                    let now = Instant::now();
+                    if let Some(s) = p.session.take().filter(|s| s.cable) {
+                        // Most likely pulled out: reconnect some other way first.
+                        p.path_failed(s.conn.remote_address(), now);
+                    }
                     p.state = None;
-                    p.next_dial = Instant::now() + Duration::from_secs(if me_lower { 1 } else { 4 });
+                    p.next_dial = now + Duration::from_secs(if me_lower { 1 } else { 4 });
                     Some(p.info.name.clone())
                 }
                 _ => None,
@@ -840,6 +952,7 @@ impl Node {
 
     /// Paired devices that are offline, have an address and are due a retry.
     fn take_dial_candidates(&self, now: Instant) -> Vec<(String, SocketAddr)> {
+        let nets = discovery::local_networks();
         let trust = self.inner.trust.lock().unwrap();
         let mut peers = self.inner.peers.lock().unwrap();
         let mut out = Vec::new();
@@ -852,7 +965,7 @@ impl Node {
             if p.online() || p.dialing || now < p.next_dial {
                 continue;
             }
-            if let Some(addr) = p.addr {
+            if let Some(addr) = p.best_path(&nets, now) {
                 p.dialing = true;
                 out.push((d.id.clone(), addr));
             }
@@ -860,14 +973,40 @@ impl Node {
         out
     }
 
+    /// Tests: connects to `id` again while connected, the way moving on to a
+    /// cable does (only the device with the lower id's new connection wins).
+    #[doc(hidden)]
+    pub fn reconnect_for_test(&self, id: &str) {
+        let addr = {
+            let mut peers = self.inner.peers.lock().unwrap();
+            match peers.get_mut(id) {
+                Some(p) if p.online() && !p.dialing => {
+                    p.dialing = true;
+                    p.session.as_ref().map(|s| s.conn.remote_address())
+                }
+                _ => None,
+            }
+        };
+        if let Some(addr) = addr {
+            self.spawn_dial(id.to_string(), addr);
+        }
+    }
+
+    /// Tests: which connection to `id` is in use.
+    #[doc(hidden)]
+    pub fn connection_for_test(&self, id: &str) -> Option<usize> {
+        self.inner.peers.lock().unwrap().get(id).and_then(|p| p.session.as_ref()).map(|s| s.sid)
+    }
+
     /// Dial a paired device now unless already online or dialing.
     pub(crate) fn dial_now(&self, id: &str) {
+        let nets = discovery::local_networks();
         let addr = {
             let mut peers = self.inner.peers.lock().unwrap();
             match peers.get_mut(id) {
                 Some(p) if !p.online() && !p.dialing && p.addr.is_some() => {
                     p.dialing = true;
-                    p.addr
+                    p.best_path(&nets, Instant::now())
                 }
                 _ => None,
             }
@@ -885,10 +1024,25 @@ impl Node {
             if let Some(p) = peers.get_mut(&id) {
                 p.dialing = false;
                 if let Err(e) = res {
-                    p.fails = (p.fails + 1).min(5);
-                    let secs = (3u64 << p.fails).min(60);
-                    p.next_dial = Instant::now() + Duration::from_secs(secs);
-                    debug!(peer = %id, %addr, "connect failed, retry in {secs}s: {e:#}");
+                    let now = Instant::now();
+                    p.path_failed(addr, now);
+                    if p.online() {
+                        // Trying a better way (the cable) while connected: stay as is.
+                        debug!(peer = %id, %addr, "couldn't move the connection there: {e:#}");
+                    } else if p
+                        .paths
+                        .iter()
+                        .any(|s| s.addr != addr && s.failed.is_none_or(|t| now - t >= PATH_FAILED_FOR))
+                    {
+                        // Another address to try (Wi-Fi when the cable failed): right away.
+                        p.next_dial = now + Duration::from_millis(300);
+                        debug!(peer = %id, %addr, "connect failed, trying another address: {e:#}");
+                    } else {
+                        p.fails = (p.fails + 1).min(5);
+                        let secs = (3u64 << p.fails).min(60);
+                        p.next_dial = now + Duration::from_secs(secs);
+                        debug!(peer = %id, %addr, "connect failed, retry in {secs}s: {e:#}");
+                    }
                 }
             }
         });
@@ -908,6 +1062,7 @@ impl Node {
             for (id, addr) in self.take_dial_candidates(now) {
                 self.spawn_dial(id, addr);
             }
+            self.check_cable(now);
             if let Some(d) = &self.inner.discovery {
                 if now.duration_since(last_announce) >= BEACON_EVERY && self.wants_beacon(now) {
                     d.announce(&self.beacon(true)).await;
@@ -928,7 +1083,66 @@ impl Node {
             return true;
         }
         let peers = self.inner.peers.lock().unwrap();
-        trust.list().iter().any(|d| !peers.get(&d.id).is_some_and(|p| p.online()))
+        if trust.list().iter().any(|d| !peers.get(&d.id).is_some_and(|p| p.online())) {
+            return true;
+        }
+        // A cable is plugged in: until the PCs connected some other way are
+        // on it too, tell them where this one is on it.
+        let cable = discovery::local_networks().iter().any(|n| n.wired);
+        cable
+            && peers
+                .values()
+                .any(|p| p.online() && !p.on_cable() && p.info.platform != ic_proto::Platform::Android)
+    }
+
+    /// Moves connections on to a cable when one is plugged in, and off it as
+    /// soon as it's pulled out (rather than after the connection times out).
+    fn check_cable(&self, now: Instant) {
+        let nets = discovery::local_networks();
+        let me = self.inner.identity.id.clone();
+        let mut better = Vec::new();
+        {
+            let mut peers = self.inner.peers.lock().unwrap();
+            for (id, p) in peers.iter_mut() {
+                let Some(s) = p.session.as_ref().filter(|s| s.alive()) else { continue };
+                let (addr, cable, conn) = (s.conn.remote_address(), s.cable, s.conn.clone());
+                if cable {
+                    if !discovery::over_cable(addr, &nets) {
+                        info!("the cable to {} was pulled out", p.info.name);
+                        conn.close(close::NORMAL, b"cable pulled out");
+                        p.path_failed(addr, now);
+                    }
+                    continue;
+                }
+                // The device with the lower id moves it (the other's new
+                // connection would lose to the current one).
+                if me.as_str() < id.as_str() && !p.dialing {
+                    if let Some(to) = p.cable_path(&nets, now).filter(|to| *to != addr) {
+                        better.push((id.clone(), to));
+                    }
+                }
+            }
+        }
+        for (id, to) in better {
+            // A file or a picture on its way would break: move when it's done.
+            if self.transfers_with(&id) || self.video_with(&id) {
+                continue;
+            }
+            let go = {
+                let mut peers = self.inner.peers.lock().unwrap();
+                match peers.get_mut(&id) {
+                    Some(p) if !p.dialing => {
+                        p.dialing = true;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if go {
+                info!("moving the connection to {} on to the cable", self.peer_name(&id));
+                self.spawn_dial(id, to);
+            }
+        }
     }
 
     fn expire_discovered(&self, now: Instant) {
@@ -994,8 +1208,11 @@ impl Node {
             });
             p.info.name = b.name.clone();
             p.info.platform = b.platform;
-            let moved = p.addr != Some(addr);
-            p.addr = Some(addr);
+            let moved = !p.paths.iter().any(|s| s.addr == addr);
+            p.heard_at(addr, now);
+            if !p.online() {
+                p.addr = Some(addr);
+            }
             p.last_seen = Some(now);
             if paired && !p.online() && (moved || p.fails > 0) {
                 p.fails = 0;
@@ -1012,6 +1229,7 @@ impl Node {
                 addr: Some(addr.to_string()),
                 perms: None,
                 state: None,
+                cable: false,
             });
             (found, reply)
         };
@@ -1031,4 +1249,47 @@ async fn write_loop(mut send: quinn::SendStream, mut rx: mpsc::Receiver<Msg>) {
         }
     }
     let _ = send.finish();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn net(ip: [u8; 4], prefix: u8, wired: bool) -> LocalNet {
+        LocalNet { ip: Ipv4Addr::from(ip), prefix, wired }
+    }
+
+    #[test]
+    fn the_cable_is_preferred_while_it_works() {
+        let now = Instant::now();
+        let wifi: SocketAddr = "10.216.185.199:47801".parse().unwrap();
+        let cable: SocketAddr = "169.254.7.8:47801".parse().unwrap();
+        let both = [net([10, 216, 185, 66], 24, false), net([169, 254, 1, 2], 16, true)];
+        let mut p = Peer::new(DeviceInfo {
+            id: "b".into(),
+            name: "Laptop".into(),
+            platform: ic_proto::Platform::Windows,
+            app_version: String::new(),
+        });
+        p.heard_at(cable, now);
+        p.heard_at(wifi, now); // heard over Wi-Fi more recently
+        assert_eq!(p.best_path(&both, now), Some(cable), "the cable wins");
+        assert_eq!(p.cable_path(&both, now), Some(cable));
+
+        // Pulled out: its network is gone here, so Wi-Fi comes first.
+        let wifi_only = [both[0]];
+        assert_eq!(p.best_path(&wifi_only, now), Some(wifi));
+        assert_eq!(p.cable_path(&wifi_only, now), None);
+
+        // Failed: Wi-Fi first for a while, then the cable again.
+        p.path_failed(cable, now);
+        assert_eq!(p.best_path(&both, now), Some(wifi));
+        assert_eq!(p.cable_path(&both, now), None);
+        let later = now + PATH_FAILED_FOR;
+        p.heard_at(cable, later);
+        assert_eq!(p.best_path(&both, later), Some(cable));
+
+        // Not heard over the cable for a while: not worth moving to.
+        assert_eq!(p.cable_path(&both, later + PATH_FRESH), None);
+    }
 }

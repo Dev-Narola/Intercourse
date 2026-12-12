@@ -17,6 +17,9 @@ pub struct DeviceView {
     pub addr: Option<String>,
     pub perms: Option<Permissions>,
     pub state: Option<DeviceState>,
+    /// Connected over a cable (Ethernet), not Wi-Fi.
+    #[serde(default)]
+    pub cable: bool,
 }
 
 /// "Do these codes match?" — shown on both devices during pairing.
@@ -370,6 +373,7 @@ mod tests {
                 addr: Some("192.168.1.2:47801".into()),
                 perms: Some(Permissions::default()),
                 state: None,
+                cable: true,
             }]),
             IpcReply::Camera(CameraFeed::Frame {
                 pts_us: 5,

@@ -317,9 +317,9 @@ stateDiagram-v2
 |---|---|---|---|
 | Capture while remote | Low-level hooks swallow events; real cursor parked; deltas from Raw Input | `XGrabPointer`/`XGrabKeyboard` + XInput2 raw events | InputCapture portal barriers + libei (GNOME 46+, KDE 6.1+); evdev grab fallback |
 
-**On the target PC:** `SendInput` (Windows; absolute position on entry, relative after), libei or `uinput` (Linux). When an app on the target holds the pointer (hidden and confined to its window, or under a full-screen app: a game turning its view), the target says so (`InputHeld`) and the controlling PC sends relative motion datagrams instead of positions; the side edges lead nowhere until the app lets go, so the view turns without end.
+**On the target PC:** `SendInput` (Windows; absolute position on entry, relative after), libei or `uinput` (Linux). When an app on the target holds the pointer (hidden and confined to its window, or under a full-screen app: a game turning its view), the target says so (`InputHeld`) and the controlling PC sends relative motion datagrams instead of positions; the side edges lead nowhere until the app lets go, so the view turns without end. The core runs without admin rights, so admin windows can't be controlled on Windows. P1 adds an optional elevated helper (Task Scheduler "run with highest privileges").
 
-**Keyboards follow the pointer:** the device the pointer was last used on (its own mouse moved it, or another device's cursor arrived) tells the PCs (`InputFocus`), and each PC's keyboard then types there while its mouse stays home; a real use of a PC's own mouse (a click, the wheel, a few pixels of movement) brings the pointer, and the typing, back to it. The core runs without admin rights, so admin windows can't be controlled on Windows. P1 adds an optional elevated helper (Task Scheduler "run with highest privileges").
+**Keyboards follow the pointer:** the device the pointer was last used on (its own mouse moved it, or another device's cursor arrived) tells the PCs (`InputFocus`), and each PC's keyboard then types there while its mouse stays home; a real use of a PC's own mouse (a click, the wheel, a few pixels of movement) brings the pointer, and the typing, back to it.
 
 **Lock detection** (sent as `DeviceState.locked`):
 
@@ -430,7 +430,13 @@ flowchart LR
   - Android apps can't turn on tethering, so the owner taps Hotspot once.
   - PCs remember hub networks and, when no shared network with peers exists, join automatically (P1): Windows Native Wi-Fi `WlanConnect`, Linux NetworkManager over D-Bus.
   - Traffic between devices on the hotspot stays local and uses no mobile data.
-- **Windows firewall:** the installer allows `intercourse-core.exe` and `intercourse-media.exe` on UDP 47800–47801 and mDNS 5353 for **Private and Public** profiles.
+- **Ethernet cable between PCs:**
+  - With no router on the cable, Windows gives each end a link-local address (169.254.x.x); beacons go out on that network too, so the PCs find each other with no Wi-Fi at all.
+  - A "cable" is an Ethernet adapter with no gateway (GetAdaptersAddresses); Ethernet to a router isn't one, since the other device may be on that router's Wi-Fi.
+  - Each device remembers every address a peer was heard at. Over a cable always wins: while connected some other way, the device with the lower id dials the cable address and the new connection replaces the old one (which lingers 2 s, whole, so nothing in flight is lost and neither side sees the device go offline). A file transfer or a camera/screen stream in progress delays the move; sound is restarted on the new connection.
+  - Connections over a cable use 0.8 s keep-alives and a 4 s idle timeout, and a cable whose network disappears closes its connection at once: unplugged, the devices are back on Wi-Fi in a few seconds.
+  - Over a cable the sound buffer is 30 ms instead of 60 ms.
+- **Windows firewall:** the installer asks once for an administrator (`admin.ps1`), removes the rules Windows made at the first-run prompt (answering "private" also blocks public networks, and a block beats an allow) and allows `intercourse.exe` and `intercourse-core.exe` on UDP for **every** profile: a bare cable is an "Unidentified network", which Windows treats as public.
 - **Android Wi-Fi:**
   - `WifiLock` (`WIFI_MODE_FULL_LOW_LATENCY`) only while mouse, sound or video is active, to stop power-save lag spikes.
   - `MulticastLock` only during discovery.

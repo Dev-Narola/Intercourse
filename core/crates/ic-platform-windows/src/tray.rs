@@ -52,6 +52,8 @@ pub struct TrayDevice {
     /// "Android", "Windows", ...
     pub kind: String,
     pub online: bool,
+    /// Connected by an Ethernet cable.
+    pub cable: bool,
 }
 
 /// Everything the icon and menu show.
@@ -591,7 +593,11 @@ impl Menu {
         }
         for d in &s.paired {
             let sub = CreatePopupMenu();
-            let status = if d.online { "Connected" } else { "Not Connected" };
+            let status = match (d.online, d.cable) {
+                (true, true) => "Connected by Cable",
+                (true, false) => "Connected",
+                (false, _) => "Not Connected",
+            };
             insert(sub, &format!("{} \u{00B7} {status}", d.kind), 0, std::ptr::null_mut(), GRAY);
             separator(sub);
             let send = Cmd::Do(TrayAction::SendFiles(d.id.clone()));
@@ -810,7 +816,13 @@ mod tests {
     use super::*;
 
     fn dev(name: &str, online: bool) -> TrayDevice {
-        TrayDevice { id: name.to_lowercase(), name: name.into(), kind: "Android".into(), online }
+        TrayDevice {
+            id: name.to_lowercase(),
+            name: name.into(),
+            kind: "Android".into(),
+            online,
+            cable: false,
+        }
     }
 
     #[test]

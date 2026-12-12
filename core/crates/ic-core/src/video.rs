@@ -241,6 +241,15 @@ impl Node {
         f(self.inner.video.lock().unwrap().side(kind))
     }
 
+    /// Whether a camera or screen goes to or comes from `peer` now.
+    pub(crate) fn video_with(&self, peer: &str) -> bool {
+        [VideoKind::Camera, VideoKind::Screen].into_iter().any(|kind| {
+            self.with_side(kind, |s| {
+                s.watching.contains_key(peer) || s.source.as_ref().is_some_and(|src| src.peer == peer)
+            })
+        })
+    }
+
     // ----- watching another device's camera or screen -------------------------
 
     /// Asks a paired device for its camera or screen. Frames arrive on the

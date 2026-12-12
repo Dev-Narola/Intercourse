@@ -99,6 +99,12 @@ fn saved_location(root: &Path, saved: &[PathBuf]) -> PathBuf {
 }
 
 impl Node {
+    /// Whether files are on their way to or from `peer` now.
+    pub(crate) fn transfers_with(&self, peer: &str) -> bool {
+        let t = self.inner.transfers.lock().unwrap();
+        t.outgoing.values().any(|o| o.peer == peer) || t.incoming.values().any(|i| i.peer == peer)
+    }
+
     // ----- sending ----------------------------------------------------------
 
     /// Sends files and folders to a paired device. Progress and the result

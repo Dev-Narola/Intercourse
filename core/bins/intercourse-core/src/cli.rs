@@ -75,7 +75,11 @@ fn print_devices(list: &[DeviceView]) {
             d.info.name,
             d.info.platform.display(),
             short(&d.info.id),
-            d.addr.as_deref().unwrap_or("-")
+            match (d.addr.as_deref(), d.cable) {
+                (Some(a), true) => format!("{a} (cable)"),
+                (Some(a), false) => a.to_string(),
+                (None, _) => "-".into(),
+            }
         );
     }
 }

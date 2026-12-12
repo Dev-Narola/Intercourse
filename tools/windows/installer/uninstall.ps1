@@ -20,6 +20,17 @@ if ($running) {
     $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
 }
 
+# The firewall rules install.ps1 added need an administrator to go (Windows asks).
+$admin = Join-Path $dest 'admin.ps1'
+if ((Test-Path $admin) -and (Get-NetFirewallRule -Group 'Intercourse' -ErrorAction SilentlyContinue)) {
+    try {
+        $argList = '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$admin`"", '-Dir', "`"$dest`"", '-Remove'
+        Start-Process powershell.exe -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList $argList
+    } catch {
+        Write-Warning 'The firewall rules for Intercourse stay (no administrator OK).'
+    }
+}
+
 Remove-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'Intercourse' -ErrorAction SilentlyContinue
 Remove-Item -Force (Join-Path ([Environment]::GetFolderPath('Programs')) 'Intercourse.lnk') -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Intercourse' -ErrorAction SilentlyContinue
