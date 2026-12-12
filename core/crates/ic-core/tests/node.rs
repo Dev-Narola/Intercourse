@@ -855,7 +855,7 @@ async fn one_mouse_and_keyboard_for_a_row_of_devices() {
     next(
         &mut ev,
         "unlock first",
-        |e| matches!(e, NodeEvent::ControlNotice { message, .. } if message == "Unlock Phone first."),
+        |e| matches!(e, NodeEvent::ControlNotice { message, .. } if message.starts_with("Unlock Phone first.")),
     )
     .await;
     assert_eq!(pc.control_info().controlling, Some(laptop.id()));
@@ -982,6 +982,48 @@ async fn two_pcs_never_control_each_other_at_once() {
     })
     .await;
     assert_eq!(desk_hooks.calls.lock().unwrap().last(), Some(&(false, Some((960, 540)))), "not captured");
+}
+
+/// A PC's lock screen can be used over an Ethernet cable only: over Wi-Fi a
+/// PC that locks sends the mouse back, and a locked one can't be entered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_locked_pc_needs_the_cable() {
+    use ic_core::input::LocalInput;
+    use ic_proto::{DeviceState, ScreenInfo};
+    use std::sync::Arc;
+
+    let desk = node("Desk").await;
+    let laptop = node("Laptop").await;
+    pair(&desk, &laptop).await;
+    desk.set_input_capture(Arc::new(FakeCapture::default()));
+    desk.set_local_screen(ScreenInfo { width: 1920, height: 1080, scale_pct: 100 });
+    laptop.set_input_injector(Arc::new(FakeInjector::default()));
+    laptop.set_local_screen(ScreenInfo { width: 1280, height: 800, scale_pct: 100 });
+    desk.set_layout(&["Desk".into(), "Laptop".into()]).unwrap();
+    let mut ev = desk.subscribe();
+    eventually("the desk's mouse goes to the laptop", || {
+        desk.local_input(LocalInput::Edge { right: true, frac: 500 });
+        desk.control_info().controlling == Some(laptop.id())
+    })
+    .await;
+    eventually("the laptop knows", || laptop.control_info().controlled_by == Some(desk.id())).await;
+
+    // The laptop locks: over Wi-Fi, the mouse comes back.
+    laptop.set_local_state(DeviceState { locked: true, ..Default::default() });
+    eventually("home", || desk.control_info().controlling.is_none()).await;
+    eventually("the laptop is free", || laptop.control_info().controlled_by.is_none()).await;
+    eventually("the desk knows it's locked", || {
+        desk.devices().iter().any(|d| d.info.id == laptop.id() && d.state.as_ref().is_some_and(|s| s.locked))
+    })
+    .await;
+
+    // And it can't be entered while locked, saying the cable would do.
+    desk.local_input(LocalInput::Edge { right: true, frac: 500 });
+    next(&mut ev, "why", |e| {
+        matches!(e, NodeEvent::ControlNotice { message, .. } if message.contains("over an Ethernet cable"))
+    })
+    .await;
+    assert_eq!(desk.control_info().controlling, None);
 }
 
 /// A connection replaced by a new one (as when the devices move on to a

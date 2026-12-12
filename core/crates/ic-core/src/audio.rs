@@ -183,6 +183,7 @@ impl Node {
         if changed_headphones {
             self.follow_headphones();
         }
+        self.input_local_state();
     }
 
     // ----- sending ----------------------------------------------------------

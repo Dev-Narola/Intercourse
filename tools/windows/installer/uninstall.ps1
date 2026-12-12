@@ -20,14 +20,15 @@ if ($running) {
     $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
 }
 
-# The firewall rules install.ps1 added need an administrator to go (Windows asks).
+# The firewall rules and the lock-screen helper need an administrator to go (Windows asks).
 $admin = Join-Path $dest 'admin.ps1'
-if ((Test-Path $admin) -and (Get-NetFirewallRule -Group 'Intercourse' -ErrorAction SilentlyContinue)) {
+$adminParts = (Get-NetFirewallRule -Group 'Intercourse' -ErrorAction SilentlyContinue) -or (Get-Service 'IntercourseHelper' -ErrorAction SilentlyContinue)
+if ((Test-Path $admin) -and $adminParts) {
     try {
         $argList = '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$admin`"", '-Dir', "`"$dest`"", '-Remove'
         Start-Process powershell.exe -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList $argList
     } catch {
-        Write-Warning 'The firewall rules for Intercourse stay (no administrator OK).'
+        Write-Warning 'The firewall rules and lock-screen helper of Intercourse stay (no administrator OK).'
     }
 }
 

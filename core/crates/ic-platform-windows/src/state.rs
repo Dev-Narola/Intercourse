@@ -20,7 +20,7 @@ pub fn local_state() -> DeviceState {
 }
 
 /// Locked (or at a secure screen such as UAC): the input desktop isn't "Default".
-fn locked() -> bool {
+pub(crate) fn locked() -> bool {
     unsafe {
         let desk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
         if desk.is_null() {

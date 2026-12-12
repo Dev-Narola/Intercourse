@@ -9,7 +9,8 @@
 # are kept across updates.
 #
 # Windows asks once for an administrator's OK (admin.ps1): so Intercourse works
-# over an Ethernet cable between PCs. Saying no installs everything else.
+# over an Ethernet cable between PCs, and a PC on the other end of the cable
+# can type on this one's lock screen. Saying no installs everything else.
 
 param(
     [switch]$NoStart,   # don't start it now
@@ -21,7 +22,7 @@ $ErrorActionPreference = 'Stop'
 $src = $PSScriptRoot
 $dest = Join-Path $env:LOCALAPPDATA 'Programs\Intercourse'
 $exe = Join-Path $dest 'intercourse.exe'
-$files = 'intercourse.exe', 'intercourse-core.exe', 'intercourse-viewer.exe', 'admin.ps1', 'uninstall.ps1', 'version.txt'
+$files = 'intercourse.exe', 'intercourse-core.exe', 'intercourse-viewer.exe', 'intercourse-helper.exe', 'admin.ps1', 'uninstall.ps1', 'version.txt'
 
 foreach ($f in $files) {
     if (-not (Test-Path (Join-Path $src $f))) { throw "$f is missing next to install.ps1. Unpack the whole zip first." }
@@ -84,14 +85,14 @@ if ($NoLogin) {
 # The administrator part: Windows asks for an OK.
 $adminOk = $false
 if (-not $NoAdmin) {
-    Write-Host 'Windows will ask to let Intercourse work over an Ethernet cable between PCs: choose Yes.'
+    Write-Host 'Windows will ask for an administrator OK, for an Ethernet cable between PCs and typing on the lock screen over it: choose Yes.'
     $argList = '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$dest\admin.ps1`"", '-Dir', "`"$dest`""
     try {
         $p = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList $argList
         $adminOk = $p.ExitCode -eq 0
         if (-not $adminOk) { Write-Warning "The administrator part failed (code $($p.ExitCode))." }
     } catch {
-        Write-Warning 'Skipped the administrator part: an Ethernet cable between PCs may not work. Run Install.cmd again to add it.'
+        Write-Warning 'Skipped the administrator part: an Ethernet cable between PCs may not work, nor its lock screen. Run Install.cmd again to add it.'
     }
 }
 

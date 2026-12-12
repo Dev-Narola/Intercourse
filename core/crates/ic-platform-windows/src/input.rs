@@ -35,6 +35,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use ic_core::input::{Hotkey, InputCapture, InputInjector, LocalInput};
+
+use crate::lockscreen::LockScreen;
 use ic_proto::{InputEvent, MouseButton, ScreenInfo};
 use tokio::sync::mpsc::UnboundedSender;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -517,18 +519,75 @@ fn typed_text(vk: u32, scan: u32, mods: Mods) -> Option<String> {
 
 // ----- injection ----------------------------------------------------------------
 
-/// Puts another device's mouse and keyboard into this PC.
+/// Puts another device's mouse and keyboard into this PC. While it's locked,
+/// they go to the lock-screen helper instead (see [`crate::lockscreen`]).
 #[derive(Default)]
 pub struct SendInputInjector {
     held: Mutex<(HashSet<u16>, HashSet<MouseButton>)>,
+    /// Always straight into Windows (the lock-screen agent itself).
+    direct: bool,
+    lock_screen: LockScreen,
+}
+
+/// The secure desktop (lock screen or an administrator prompt) takes input
+/// now; checked at most this often.
+static SECURE: AtomicBool = AtomicBool::new(false);
+static SECURE_CHECKED: Mutex<Option<Instant>> = Mutex::new(None);
+const SECURE_EVERY: Duration = Duration::from_millis(200);
+
+fn on_secure_desktop() -> bool {
+    let mut checked = SECURE_CHECKED.lock().unwrap();
+    if checked.is_none_or(|t| t.elapsed() >= SECURE_EVERY) {
+        *checked = Some(Instant::now());
+        SECURE.store(crate::state::locked(), Ordering::Relaxed);
+    }
+    SECURE.load(Ordering::Relaxed)
+}
+
+impl SendInputInjector {
+    /// Puts input straight into the desktop this thread is on.
+    pub fn direct() -> Self {
+        Self { direct: true, ..Self::default() }
+    }
 }
 
 impl InputInjector for SendInputInjector {
     fn ready(&self) -> Result<()> {
+        if !self.direct && on_secure_desktop() {
+            return self.lock_screen.ready();
+        }
         Ok(())
     }
 
     fn inject(&self, ev: &InputEvent) {
+        if !self.direct {
+            if on_secure_desktop() {
+                self.lock_screen.send(ev);
+                return;
+            }
+            self.lock_screen.close();
+        }
+        self.put(ev);
+    }
+
+    fn pointer_held(&self) -> bool {
+        app_holds_pointer()
+    }
+
+    fn cursor_at(&self) -> Option<(u32, u32)> {
+        let (l, t, w, h) = virtual_screen();
+        let mut p = POINT { x: 0, y: 0 };
+        // SAFETY: a valid out pointer.
+        if unsafe { GetCursorPos(&mut p) } == 0 {
+            return None;
+        }
+        Some(((p.x - l).clamp(0, w as i32 - 1) as u32, (p.y - t).clamp(0, h as i32 - 1) as u32))
+    }
+}
+
+impl SendInputInjector {
+    /// Into the desktop this thread is on, with `SendInput`.
+    fn put(&self, ev: &InputEvent) {
         match ev {
             InputEvent::Enter { x, y } | InputEvent::Move { x, y } => {
                 CONTROLLED.store(true, Ordering::Relaxed);
@@ -578,20 +637,6 @@ impl InputInjector for SendInputInjector {
                 }
             }
         }
-    }
-
-    fn pointer_held(&self) -> bool {
-        app_holds_pointer()
-    }
-
-    fn cursor_at(&self) -> Option<(u32, u32)> {
-        let (l, t, w, h) = virtual_screen();
-        let mut p = POINT { x: 0, y: 0 };
-        // SAFETY: a valid out pointer.
-        if unsafe { GetCursorPos(&mut p) } == 0 {
-            return None;
-        }
-        Some(((p.x - l).clamp(0, w as i32 - 1) as u32, (p.y - t).clamp(0, h as i32 - 1) as u32))
     }
 }
 

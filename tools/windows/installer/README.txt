@@ -9,8 +9,9 @@ Install
   1. Unpack this zip anywhere.
   2. Double-click Install.cmd.
   3. Windows asks once for an administrator's OK: choose Yes. It lets
-     Intercourse work over an Ethernet cable between PCs. (No still installs
-     everything else.)
+     Intercourse work over an Ethernet cable between PCs, and type on this
+     PC's lock screen from the PC on the other end of the cable. (No still
+     installs everything else.)
 
 Intercourse has no window: its icon sits in the notification area at the
 right of the taskbar (look under the ^ arrow). Click it to add a device.
@@ -26,6 +27,12 @@ Ethernet cable between two PCs
   tray menu says "Connected by Cable"). Mouse, keyboard, sound, files and
   screens all go over it, with less delay. Pull it out and they carry on over
   Wi-Fi within a few seconds.
+
+  Locked PC: over the cable, push the mouse on to it as usual and type its
+  password or PIN on its lock screen. A small helper does that
+  ("Intercourse lock screen helper" in Services, from C:\Program Files\Intercourse):
+  it only acts while the PC is locked, never on administrator prompts.
+  Over Wi-Fi a locked PC still has to be unlocked by hand.
 
 Uninstall
   Settings > Apps > Intercourse > Uninstall. Paired devices are remembered

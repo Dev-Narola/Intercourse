@@ -16,6 +16,8 @@ mod icon;
 #[cfg(windows)]
 pub mod input;
 #[cfg(windows)]
+pub mod lockscreen;
+#[cfg(windows)]
 pub mod sound;
 #[cfg(windows)]
 pub mod state;

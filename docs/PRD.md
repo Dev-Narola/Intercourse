@@ -141,7 +141,7 @@ Priority: **P0** = required for v1.0 · **P1** = should have in v1.x · **P2** =
 | F2.2 | Arrange screens by dragging rectangles; the cursor crosses at the shared edges | P0 | Multi-monitor PCs supported |
 | F2.3 | The keyboard follows the cursor | P0 | |
 | F2.4 | Hotkeys: move to the next device in a direction, return to the home PC, lock the cursor to the current device | P0 | Defaults in [User TL;DR](USER_TLDR.md#everyday-use) |
-| F2.5 | **Locked devices:** the cursor never enters a locked device (PC lock screen, phone lock screen or screen off). The user sees "Unlock ‹device› first" and unlocks by hand. If a device locks while being controlled, the cursor returns home | P0 | |
+| F2.5 | **Locked devices:** the cursor never enters a locked phone (lock screen or screen off), nor a locked PC over Wi-Fi: the user sees "Unlock ‹device› first" and unlocks by hand. **A PC on the other end of an Ethernet cable can be entered while locked, to type its password on its lock screen** (owner request, Dec 2026), through the lock-screen helper installed with an administrator OK; it acts only while the PC is locked, never on UAC prompts. If a device locks while being controlled, the cursor returns home, except over the cable | P0 | |
 | F2.6 | **Phone control without root:** a cursor drawn on the phone; left click = tap, hold = long press, drag = swipe/drag, wheel = scroll, right click = Back, middle click = Home | P0 | Works in normal apps on Android 10+ |
 | F2.7 | Typing on the phone goes straight into the focused text box (no keyboard switching). Enter, Backspace, arrows, Tab, Ctrl+A/C/X/V, Esc = Back, Win/Super = Home, Alt+Tab = Recents | P0 on Android 13+; P1 on Android 10–12 | |
 | F2.8 | Cursor speed is consistent across devices with different resolution/scaling | P1 | |
@@ -286,7 +286,7 @@ These come from the feasibility study and are accepted by the owner:
 | Phone can't be a virtual camera/mic for other phone apps | Android blocks it without root | Phone is the *source*; PCs are the receivers |
 | Phone → PC clipboard can't be read silently in the background | Android 10+ blocks background clipboard reads | Copy detection via Accessibility, plus one-tap button |
 | Phone control is gesture-based (no hover, right click = Back) | No root, no Developer Options | Accessibility service with an on-screen cursor |
-| Cursor never enters a locked device | Lock screens can't (and shouldn't) be controlled remotely | Owner unlocks by hand |
+| Cursor never enters a locked device, except a PC over an Ethernet cable | Lock screens can't be controlled by an ordinary app; over the cable a SYSTEM helper service does it, only while locked | Owner unlocks by hand over Wi-Fi |
 | Phone screen sharing asks every time and stops on lock | Android rule (Android 14+/15+) | Accepted by owner |
 | Windows virtual mic needs a driver | Windows only lists microphones that come from drivers | VB-CABLE (free) installed once |
 | Linux virtual webcam needs a kernel module | Same idea on Linux | `v4l2loopback` installed once |

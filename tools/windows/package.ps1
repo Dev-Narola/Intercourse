@@ -29,7 +29,7 @@ if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force $stage | Out-Null
 
 $release = Join-Path $root 'core\target\release'
-foreach ($exe in 'intercourse.exe', 'intercourse-core.exe', 'intercourse-viewer.exe') {
+foreach ($exe in 'intercourse.exe', 'intercourse-core.exe', 'intercourse-viewer.exe', 'intercourse-helper.exe') {
     $path = Join-Path $release $exe
     if (-not (Test-Path $path)) { throw "$exe wasn't built" }
     Copy-Item $path $stage

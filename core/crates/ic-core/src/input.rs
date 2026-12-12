@@ -414,8 +414,15 @@ impl Node {
         }
         if let Some(st) = self.peer_state(device) {
             let phone = self.peer_platform(device) == Some(Platform::Android);
-            if st.locked || (phone && !st.screen_on) {
+            if phone && (st.locked || !st.screen_on) {
                 return Some(format!("Unlock {name} first."));
+            }
+            // A PC's lock screen works over a cable: the PC itself says
+            // whether it can (`InputRefused`).
+            if st.locked && !self.on_cable(device) {
+                return Some(format!(
+                    "Unlock {name} first. (Its lock screen can be used over an Ethernet cable.)"
+                ));
             }
         }
         if !self.inner.input.lock().unwrap().screens.contains_key(device) {
@@ -682,8 +689,36 @@ impl Node {
         }
         let injector = self.inner.input.lock().unwrap().injector.clone();
         let injector = injector.ok_or_else(|| format!("{me} can't be controlled with a mouse."))?;
-        injector.ready().map_err(|e| format!("{e:#}"))?;
+        if self.locked_here() {
+            // The lock screen: only for a device on the other end of a cable,
+            // and only if this device can reach it (a helper on PCs).
+            if !self.on_cable(peer) {
+                return Err(format!("{me} is locked. Its lock screen can be used over an Ethernet cable."));
+            }
+            injector.ready().map_err(|e| format!("{me} is locked. {e:#}"))?;
+        } else {
+            injector.ready().map_err(|e| format!("{e:#}"))?;
+        }
         Ok(injector)
+    }
+
+    /// This device is locked (its lock screen is up).
+    fn locked_here(&self) -> bool {
+        self.inner.audio.lock().unwrap().local_state.as_ref().is_some_and(|s| s.locked)
+    }
+
+    /// This device just locked or unlocked. Locked while controlled: the
+    /// controlling device keeps going only if it can use the lock screen.
+    pub(crate) fn input_local_state(&self) {
+        let by = self.inner.input.lock().unwrap().controlled_by.as_ref().map(|c| c.0.clone());
+        let Some(by) = by else { return };
+        if !self.locked_here() {
+            return;
+        }
+        if let Err(message) = self.may_control(&by) {
+            self.release_control(&by);
+            self.send_input_quiet(&by, Msg::InputRefused { message });
+        }
     }
 
     fn inject_from(&self, peer: &str, ev: InputEvent) {
@@ -806,6 +841,11 @@ impl Node {
     pub(crate) fn input_peer_state(&self, peer: &str, state: &ic_proto::DeviceState) {
         let phone = self.peer_platform(peer) == Some(Platform::Android);
         if !(state.locked || (phone && !state.screen_on)) {
+            return;
+        }
+        // A PC on the other end of a cable: its lock screen can be used (it
+        // says so if it can't, with `InputRefused`).
+        if !phone && self.on_cable(peer) {
             return;
         }
         let (here, typing) = {
